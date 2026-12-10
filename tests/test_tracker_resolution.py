@@ -309,3 +309,53 @@ class TestReverseLookup:
         (d / ".openspec.yaml").write_text("x: [unclosed\n", encoding="utf-8")
         _change(changes, "good", cites="20260708T211355")
         assert find_change_citing("20260708T211355-x", changes) == ("good", False)
+
+
+class TestEvidenceIsHonestAboutWhyItRefused:
+    """A refusal must send the operator to the right fix (plugin-agent, 2.4 review).
+
+    The verdict was already safe in both cases — LIVE, unverifiable, never written.
+    The EVIDENCE was false for one of them, and evidence is the part this module
+    makes non-negotiable: "no change declares this tracker" tells an operator to add
+    a backlink when the real fix is to repair a YAML file.
+    """
+
+    def test_unparseable_citing_change_is_named_not_reported_as_absent(
+        self, changes: Path, tmp_path: Path
+    ):
+        d = changes / "broken-change"
+        d.mkdir(parents=True)
+        (d / ".openspec.yaml").write_text(
+            "stage: [unclosed\nrequested_by: spec-agent (SCR 20261011T102747)\n",
+            encoding="utf-8",
+        )
+        r = resolve_tracker_by_stem("20261011T102747-spec-agent-to-human", changes)
+        assert r.verdict == LIVE
+        assert r.unverifiable
+        assert "broken-change" in r.evidence
+        assert "does not parse" in r.evidence
+        assert "no change declares this tracker" not in r.evidence
+        with pytest.raises(TrackerResolutionError):
+            write_system_resolution(tmp_path / "acks", "20261011T102747-x", r)
+
+    def test_genuinely_absent_still_says_so(self, changes: Path):
+        r = resolve_tracker_by_stem("20260101T000000-nobody-cites-me", changes)
+        assert "no change declares this tracker" in r.evidence
+        assert r.unverifiable
+
+    def test_a_parseable_citation_is_unaffected(self, changes: Path):
+        _change(changes, "fine", stage="spec-approved", cites="20261011T102747")
+        r = resolve_tracker_by_stem("20261011T102747-x", changes)
+        assert r.verdict == SATISFIED
+
+    def test_live_from_the_by_stem_path_is_always_unverifiable(self, changes: Path):
+        """The structural property: a linked tracker retires, so LIVE means 'cannot tell'.
+
+        Guards the docstring claim. If someone makes LIVE-and-verifiable reachable
+        here, the count a surface reports stops being a tautology and this test says so.
+        """
+        _change(changes, "in-flight", stage="spec-approved", cites="20260622T210351")
+        assert resolve_tracker_by_stem("20260622T210351-x", changes).verdict == SATISFIED
+        for stem in ("20260101T000000-absent", "20260102T000000-also-absent"):
+            r = resolve_tracker_by_stem(stem, changes)
+            assert r.verdict == LIVE and r.unverifiable

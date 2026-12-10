@@ -349,6 +349,37 @@ def find_change_citing(stem: str, changes_dir: Path) -> tuple[str, bool] | None:
     return None
 
 
+def _unparseable_citing(stem_id: str, changes_dir: Path) -> str | None:
+    """A change whose ``.openspec.yaml`` MENTIONS *stem_id* but does not parse.
+
+    :func:`find_change_citing` skips unreadable metadata, which is right for it —
+    an unparseable file cannot be trusted to establish a link. But the caller then
+    cannot tell "nothing declares this tracker" from "something declares it and its
+    metadata is broken", and those have opposite fixes: add a backlink, versus
+    repair the YAML. Reported by plugin-agent reading the by-stem path for
+    dispatch-idempotency 2.4; the verdict was already safe, the EVIDENCE was false.
+
+    Matched textually on purpose: the file does not parse, so there is no structured
+    field to read, and the stem's presence in the raw text is the strongest honest
+    signal available.
+    """
+    for folder, archived in _candidate_folders(changes_dir):
+        openspec = folder / ".openspec.yaml"
+        if not openspec.is_file() or not openspec_is_unreadable(openspec):
+            continue
+        try:
+            text = openspec.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if stem_id in set(_STEM_ID.findall(text)):
+            name = folder.name
+            if archived:
+                m = _ARCHIVE_DIR.match(name)
+                name = m.group("slug") if m else name
+            return name
+    return None
+
+
 def _candidate_folders(changes_dir: Path) -> list[tuple[Path, bool]]:
     """Change folders then archive folders, each flagged ``archived``."""
     if not changes_dir.is_dir():
@@ -369,16 +400,45 @@ def resolve_tracker_by_stem(stem: str, changes_dir: Path) -> TrackerResolution:
     conservatively: no declared link means :data:`LIVE`, flagged
     :attr:`TrackerResolution.unverifiable`, and :func:`write_system_resolution` will
     refuse it. A queue row that cannot be traced to a change stays in the queue.
+
+    **A LIVE verdict from THIS entry point is always unverifiable, structurally.**
+    Noted because it is easy to misread a count as a finding (I did, and said so to
+    spec-agent). A tracker that links to an existing change folder is
+    :data:`SATISFIED` by design — D3 defines satisfied as "the change folder exists,
+    the approval happened however it came to be recorded" — so a tracker for an
+    IN-FLIGHT change retires too. Reaching LIVE-and-verifiable here would need the
+    cited folder to vanish between the lookup and the resolve. Therefore "zero
+    trackers are genuinely live" is a tautology of this path, not a measurement of
+    the corpus; the informative numbers are how many RETIRE versus how many are
+    unverifiable. Found by plugin-agent reading this path for 2.4.
     """
     found = find_change_citing(stem, changes_dir)
-    if found is None:
-        return TrackerResolution(
-            change=stem,
-            verdict=LIVE,
-            evidence=(
-                "no change declares this tracker — cannot verify which change it "
-                "refers to; refusing to resolve (fail closed)"
-            ),
-            unverifiable=True,
-        )
-    return resolve_tracker(found[0], changes_dir)
+    if found is not None:
+        return resolve_tracker(found[0], changes_dir)
+
+    # Distinguish "nothing declares this" from "something does and will not parse".
+    # Both refuse to resolve, but they send an operator to different fixes.
+    stem_id_match = _STEM_ID.search(stem)
+    if stem_id_match is not None:
+        broken = _unparseable_citing(stem_id_match.group(1), changes_dir)
+        if broken is not None:
+            return TrackerResolution(
+                change=broken,
+                verdict=LIVE,
+                evidence=(
+                    f"change {broken!r} mentions this tracker but its .openspec.yaml "
+                    "does not parse — cannot verify its stage; refusing to resolve "
+                    "(fail closed)"
+                ),
+                unverifiable=True,
+            )
+
+    return TrackerResolution(
+        change=stem,
+        verdict=LIVE,
+        evidence=(
+            "no change declares this tracker — cannot verify which change it "
+            "refers to; refusing to resolve (fail closed)"
+        ),
+        unverifiable=True,
+    )
