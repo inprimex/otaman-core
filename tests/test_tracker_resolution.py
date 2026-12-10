@@ -406,6 +406,39 @@ class TestUnevaluatedIsADistinctOutcome:
         with pytest.raises(TrackerResolutionError, match="needs a cause"):
             TrackerResolution(change="c", verdict=UNEVALUATED, evidence="x")
 
+    def test_unevaluated_without_the_flag_is_refused(self):
+        """The two consumers branch on different fields; they must not disagree.
+
+        plugin's blocked guard reads `.unverifiable` (it predates this verdict), cli's
+        doctor reads the verdict. An object where those disagree makes one silently
+        wrong — plugin would report a tracker nothing could judge as known-pending.
+        Found by cli-agent reading the dataclass after core #143.
+        """
+        with pytest.raises(TrackerResolutionError, match="must set unverifiable=True"):
+            TrackerResolution(
+                change="c",
+                verdict=UNEVALUATED,
+                evidence="x",
+                cause=CAUSE_NO_DECLARED_LINK,
+            )
+
+    def test_live_with_the_flag_stays_legal(self):
+        """resolve_tracker's unparseable branch: identified change, unreadable stage."""
+        r = TrackerResolution(change="c", verdict=LIVE, evidence="x", unverifiable=True)
+        assert r.unverifiable and r.verdict == LIVE
+
+    def test_both_core_construction_sites_satisfy_the_invariant(self, changes: Path):
+        """Not just constructible correctly — the real paths do it."""
+        d = changes / "broken"
+        d.mkdir(parents=True)
+        (d / ".openspec.yaml").write_text(
+            "answers_trackers:\n  - 20261011T102747\nstage: [unclosed\n", encoding="utf-8"
+        )
+        for stem in ("20261011T102747-a", "20260101T000000-b"):
+            r = resolve_tracker_by_stem(stem, changes)
+            assert r.verdict == UNEVALUATED
+            assert r.unverifiable, f"{stem}: construction site dropped the flag"
+
     def test_a_cause_on_a_non_unevaluated_verdict_is_refused(self):
         with pytest.raises(TrackerResolutionError, match="only meaningful"):
             TrackerResolution(

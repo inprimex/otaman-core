@@ -138,6 +138,22 @@ class TrackerResolution:
                 f"{self.change!r}: an {UNEVALUATED} verdict needs a cause from "
                 f"{list(UNEVALUATED_CAUSES)}; got {self.cause!r}"
             )
+        # UNEVALUATED implies unverifiable. Enforced because two consumers branch on
+        # DIFFERENT fields for the same question: plugin's blocked guard reads
+        # ``.unverifiable`` (it predates this verdict), cli's doctor reads the
+        # verdict. An object where they disagree makes one of them silently wrong —
+        # plugin would report a tracker nothing could judge as known-pending, which
+        # is the overclaim their 2.4 exists to remove. Found by cli-agent reading
+        # this dataclass after core #143 (20261210T155916); both construction sites
+        # in core already pass the flag, so this closes a hole rather than changing
+        # behaviour. LIVE + unverifiable stays legal: that is resolve_tracker's
+        # unparseable branch, reached with a change already identified.
+        if self.verdict == UNEVALUATED and not self.unverifiable:
+            raise TrackerResolutionError(
+                f"{self.change!r}: an {UNEVALUATED} verdict must set unverifiable=True — "
+                "a consumer branching on the flag and one branching on the verdict "
+                "would otherwise disagree about the same resolution"
+            )
         if self.verdict != UNEVALUATED and self.cause is not None:
             raise TrackerResolutionError(
                 f"{self.change!r}: cause {self.cause!r} is only meaningful for an "
