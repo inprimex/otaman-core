@@ -134,7 +134,53 @@ class TestBothValidatorsAgree:
         ({"role": "CTO-Reviewer"}, False),
         ("9lives", False),
         ({"role": ""}, False),
+        # The misspelled key. Measured against the plugin consumer before its 2.2
+        # (20261210T110640): the hook took the absent-triggers branch and notified
+        # on EVERY kind, so a one-character typo silently widened a narrow
+        # subscription. Same class as router local-only vs local_only_classes.
+        ({"role": "cto-reviewer", "trigers": ["ci-change"]}, False),
+        # Defence-in-depth inputs plugin-agent carried, now screened by canon
+        # before reaching their guards (20261210T112411). Kept here so the two
+        # sides agree on them rather than only plugin asserting it.
+        ("two words", False),
+        ("agent/foo", False),
     ]
+
+    def test_the_table_is_not_degenerate(self):
+        """A pairwise table that drifted to all-accept or all-refuse asserts nothing.
+
+        plugin-agent's catch (20261210T113339): "core accepts == hook accepts" passes
+        happily if BOTH sides degenerate to refusing everything, so the pairing needs a
+        guard that the table still discriminates.
+
+        Scope, verified by sabotage rather than assumed: this guards the TABLE, not the
+        code. Making the parser refuse everything leaves this test GREEN (the declared
+        expectations are unchanged) and is caught by
+        :meth:`test_the_correctly_spelled_key_still_scopes_narrowly` plus 18 others.
+        What this one catches is someone editing the rows until they no longer
+        discriminate — which would silently retire the pairing above.
+        """
+        accepted = [row for row, valid in self.ROWS if valid]
+        refused = [row for row, valid in self.ROWS if not valid]
+        assert accepted, "no accepting rows — the table cannot detect over-refusal"
+        assert refused, "no refusing rows — the table cannot detect over-acceptance"
+
+    def test_the_correctly_spelled_key_still_scopes_narrowly(self):
+        """The control for the typo row: 'refuse everything' passes it and is not a fix.
+
+        The misspelled-key row only proves something in company with this one — a
+        parser that refused every map would satisfy the refusal assertion while
+        destroying the feature the typo was meant to reach.
+        """
+        from otaman_core.observers import parse_observers
+
+        (obs,) = parse_observers(
+            {"observers": [{"role": "cto-reviewer", "triggers": ["ci-change"]}]}
+        )
+        assert obs.triggers == ("ci-change",)
+        assert obs.matches(["ci-change"])
+        assert not obs.matches(["code-change", "dockerfile-change"])
+        assert _errors([{"role": "cto-reviewer", "triggers": ["ci-change"]}]) == []
 
     @pytest.mark.parametrize("row,valid", ROWS)
     def test_row_agrees_across_both_validators(self, row: object, valid: bool):
