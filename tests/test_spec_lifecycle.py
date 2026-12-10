@@ -784,3 +784,80 @@ class TestDispatchGateFailsClosed:
         assert (
             check_dispatch_gate_at(p, parse_spec_policy({"enforcement": "block"})).allowed is True
         )
+
+
+class TestAttestationSurface:
+    """1.4 + the D3 ruling: the surface is a `via <surface>` token in a STRING.
+
+    Ruled by core as design D3 delegated, with the parser in front of me: 62 of 84
+    live records already name the surface inside `approved_by`, in five spellings,
+    and every gate parses that field as a string.
+    """
+
+    def test_the_vocabulary_is_a_core_constant(self):
+        from otaman_core.spec_lifecycle import ATTESTATION_SURFACES
+
+        assert set(ATTESTATION_SURFACES) == {"console", "cli"}
+
+    @pytest.mark.parametrize(
+        "value,expected",
+        [
+            ("roman (spec-approved 2026-12-10T09:56:39Z, via otaman -i)", "console"),
+            ("roman (broadcast 20261209T224440, confirmed via otaman -i)", "console"),
+            ("roman (confirmed in otaman -i)", "console"),
+            ("roman (spec-approved 2026-12-10, via console)", "console"),
+            ("roman via otaman approve on the terminal", "cli"),
+            ("roman (via cli)", "cli"),
+        ],
+        ids=["via-otaman-i", "confirmed-via", "confirmed-in", "via-console", "terminal", "via-cli"],
+    )
+    def test_every_measured_live_spelling_normalises(self, value, expected):
+        """All five spellings found in the real corpus, plus the canonical one.
+
+        Normalised rather than refused: those records are history, and refusing them
+        would make a correct past attestation read as malformed.
+        """
+        from otaman_core.spec_lifecycle import attestation_surface
+
+        assert attestation_surface(value) == expected
+
+    def test_a_record_that_does_not_say_yields_None_never_a_guess(self):
+        from otaman_core.spec_lifecycle import attestation_surface
+
+        assert attestation_surface("roman") is None
+        assert attestation_surface("ratified: roman — because") is None
+        assert attestation_surface(None) is None
+        assert attestation_surface({"surface": "console"}) is None
+
+    def test_the_writer_refuses_an_unknown_surface(self):
+        """Canon: no caller may record a surface it did not use."""
+        from otaman_core.spec_lifecycle import SpecLifecycleError, format_attestation
+
+        with pytest.raises(SpecLifecycleError, match="unknown attestation surface"):
+            format_attestation("roman", surface="telepathy", at="2026-12-10T00:00:00Z")
+
+    def test_the_writer_refuses_an_unnamed_approver(self):
+        from otaman_core.spec_lifecycle import SpecLifecycleError, format_attestation
+
+        with pytest.raises(SpecLifecycleError, match="must name who"):
+            format_attestation("  ", surface="cli", at="2026-12-10T00:00:00Z")
+
+    def test_what_it_writes_is_what_it_reads(self):
+        """Round-trip: the writer's output must be distinguishable by the reader."""
+        from otaman_core.spec_lifecycle import (
+            ATTESTATION_SURFACES,
+            attestation_surface,
+            format_attestation,
+        )
+
+        for surface in ATTESTATION_SURFACES:
+            value = format_attestation("roman", surface=surface, at="2026-12-10T20:30:00Z")
+            assert attestation_surface(value) == surface
+
+    def test_the_value_stays_a_string_so_existing_gates_still_read_it(self):
+        """The decisive constraint: has_approval requires isinstance(str)."""
+        from otaman_core.spec_lifecycle import format_attestation, has_approval
+
+        value = format_attestation("roman", surface="console", at="2026-12-10T20:30:00Z")
+        assert isinstance(value, str)
+        assert has_approval({"approved_by": value})
