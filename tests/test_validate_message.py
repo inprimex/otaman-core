@@ -773,3 +773,65 @@ class TestHandSendableClassification:
     def test_privileged_types_are_not_hand_sendable(self):
         # a human-decision/approval is never hand-sent via `otaman send` (F012)
         assert PRIVILEGED_TYPES.isdisjoint(HAND_SENDABLE_TYPES)
+
+
+class TestCCRecipientsAreValidatedToo:
+    """`cc:` is the recipient rule applied to the field it was never extended to.
+
+    Reported by cli-agent (20261210T142444) from their own typo: `otaman send
+    --cc spec-azgent` reported "CC copies: 3 written" and wrote a file addressed to
+    an identity no `otaman check` runs as. It validated because each CC copy carries
+    the REAL primary in `to:`, so the bad name in `cc:` was never looked at.
+    """
+
+    KNOWN = {"core-agent", "spec-agent", "plugin-agent", "cli-agent"}
+
+    def _msg(self, cc_line: str) -> str:
+        return (
+            "---\n"
+            "id: 20261210T142322-x\n"
+            "from: cli-agent\n"
+            "to: core-agent\n"
+            f"{cc_line}"
+            "priority: normal\n"
+            "type: question\n"
+            "timestamp: 2026-12-10T14:23:22+00:00\n"
+            "status: pending\n"
+            "---\n\n## Subject: test\n\nbody\n"
+        )
+
+    def _errors(self, cc_line: str) -> list[str]:
+        return validate_message_content(self._msg(cc_line), known_agents=self.KNOWN)[0]
+
+    def test_an_unknown_cc_name_is_refused(self):
+        errs = self._errors("cc: [spec-azgent, spec-agent]\n")
+        assert any("spec-azgent" in e for e in errs)
+
+    def test_the_refusal_says_why_it_matters(self):
+        """A name is not enough: the operator must know the copy is undeliverable."""
+        (err,) = [e for e in self._errors("cc: [nope-agent]\n") if "nope-agent" in e]
+        assert "undeliverable" in err
+        assert "otaman check" in err
+
+    def test_the_scalar_form_is_checked_too(self):
+        assert any("spec-azgent" in e for e in self._errors("cc: spec-azgent\n"))
+
+    def test_human_stays_legal_in_cc(self):
+        """routing_rules fan-out and outcome-proposals CC human; it is not an agent."""
+        assert self._errors("cc: [human]\n") == []
+
+    def test_a_clean_cc_list_passes(self):
+        assert self._errors("cc: [spec-agent, plugin-agent]\n") == []
+
+    def test_an_absent_cc_passes(self):
+        assert self._errors("") == []
+
+    def test_to_is_still_checked(self):
+        """The control: the rule this extends must keep working."""
+        msg = self._msg("cc: [spec-agent]\n").replace("to: core-agent", "to: core-azgent")
+        errs = validate_message_content(msg, known_agents=self.KNOWN)[0]
+        assert any("core-azgent" in e for e in errs)
+
+    def test_no_known_agents_means_no_recipient_check_at_all(self):
+        """Unchanged behaviour: the check is gated on a roster being supplied."""
+        assert validate_message_content(self._msg("cc: [spec-azgent]\n"))[0] == []

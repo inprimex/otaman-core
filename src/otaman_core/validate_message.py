@@ -18,7 +18,7 @@ import re
 import sys
 from pathlib import Path
 
-from otaman_core.frontmatter import parse_bus_timestamp
+from otaman_core.frontmatter import cc_recipients, parse_bus_timestamp
 
 try:
     import yaml
@@ -469,6 +469,26 @@ def validate_message_content(
             unknown = [r for r in recipients if r not in known_agents and r not in ("human", "all")]
             if unknown:
                 errors.append(f"Unknown recipient agent(s): {unknown!r} (not in agents.yaml)")
+
+        # cc: is the SAME rule applied to the field it was never extended to.
+        # Reported by cli-agent (20261210T142444) after their own typo: an
+        # `otaman send --cc spec-azgent` reported "CC copies: 3 written" and wrote a
+        # file addressed to an identity no `otaman check` runs as. It validated
+        # because each CC copy carries the REAL primary in `to:`, so the bad name in
+        # `cc:` was never looked at — undeliverable, pending forever, and reported
+        # as success. Read through :func:`cc_recipients` rather than re-parsing, so
+        # the string-or-list shapes stay normalised in one place.
+        cc_unknown = [
+            name
+            for name in cc_recipients(fm)
+            if name not in known_agents and name not in ("human", "all")
+        ]
+        if cc_unknown:
+            errors.append(
+                f"Unknown CC recipient agent(s): {cc_unknown!r} (not in agents.yaml). "
+                "A CC copy addressed to an unknown identity is undeliverable: no "
+                "'otaman check' runs as that name, so it stays pending forever."
+            )
 
     # Broadcast whitelist check (always; not gated on known_agents)
     msg_type = fm.get("type", "")
