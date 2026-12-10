@@ -38,11 +38,13 @@ still at ``stage: authored`` (sghc, 2026-09-30).
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
-from otaman_core.spec_lifecycle import openspec_is_unreadable, read_stage
+from otaman_core.spec_lifecycle import openspec_is_unreadable, read_openspec, read_stage
 
 #: A tracker is TERMINAL when its change is archived — the work is done and filed
 #: away, so the tracker can never become actionable again.
@@ -57,9 +59,27 @@ SATISFIED = "satisfied"
 #: conservative direction, because a wrongly-retired tracker is invisible.
 LIVE = "live"
 
-#: The verdict vocabulary (task 1.1). Consumers assert against THIS tuple, never an
-#: inline copy — seam 4.1 fails on each consuming side if it is shadowed or inlined.
-VERDICTS: tuple[str, ...] = (TERMINAL, SATISFIED, LIVE)
+#: UNEVALUATED when the tracker's change cannot be IDENTIFIED at all (task 1.5).
+#: A third outcome, distinct from resolved and from still-pending: "we did not
+#: manage to judge this" is not the same claim as "we judged it and it is open",
+#: and a surface that renders them alike cannot be triaged — which is the defect
+#: this whole arm exists to remove, one level up. Never retires; see :attr:`cause`.
+UNEVALUATED = "unevaluated"
+
+#: The verdict vocabulary (task 1.1, extended by 1.5). Consumers assert against
+#: THIS tuple, never an inline copy — seam 4.1 fails on each consuming side if it
+#: is shadowed or inlined.
+VERDICTS: tuple[str, ...] = (TERMINAL, SATISFIED, LIVE, UNEVALUATED)
+
+#: Why a tracker came back :data:`UNEVALUATED`, as a machine-readable token rather
+#: than prose. Task 1.5 requires the cause be "available to callers"; a surface that
+#: has to regex the evidence sentence to group causes is one refactor from silence.
+CAUSE_NO_DECLARED_LINK = "no-declared-link"
+CAUSE_UNREADABLE_METADATA = "unreadable-metadata"
+
+#: Every cause an UNEVALUATED verdict can carry. A consumer rendering the count by
+#: cause (the spec's "state the count and the cause") iterates this.
+UNEVALUATED_CAUSES: tuple[str, ...] = (CAUSE_NO_DECLARED_LINK, CAUSE_UNREADABLE_METADATA)
 
 #: The verdicts that retire a tracker from a human-facing queue. ``LIVE`` is absent
 #: by construction: it is the verdict that means "leave this row alone".
@@ -97,6 +117,10 @@ class TrackerResolution:
     verdict: str
     evidence: str
     unverifiable: bool = False
+    #: For an UNEVALUATED verdict, WHY — one of :data:`UNEVALUATED_CAUSES`. None for
+    #: every other verdict. Kept machine-readable so a surface can group by cause
+    #: without parsing :attr:`evidence` prose (task 1.5).
+    cause: str | None = None
 
     def __post_init__(self) -> None:
         if self.verdict not in VERDICTS:
@@ -106,6 +130,18 @@ class TrackerResolution:
         if not self.evidence:
             raise TrackerResolutionError(
                 f"verdict {self.verdict!r} for {self.change!r} carries no evidence"
+            )
+        # An UNEVALUATED verdict without a cause is the silence this change removes:
+        # "we could not judge it" is only actionable if it says why.
+        if self.verdict == UNEVALUATED and self.cause not in UNEVALUATED_CAUSES:
+            raise TrackerResolutionError(
+                f"{self.change!r}: an {UNEVALUATED} verdict needs a cause from "
+                f"{list(UNEVALUATED_CAUSES)}; got {self.cause!r}"
+            )
+        if self.verdict != UNEVALUATED and self.cause is not None:
+            raise TrackerResolutionError(
+                f"{self.change!r}: cause {self.cause!r} is only meaningful for an "
+                f"{UNEVALUATED} verdict, not {self.verdict!r}"
             )
 
     @property
@@ -294,38 +330,63 @@ def retired_by(acks_dir: Path, stem: str) -> str | None:
 #: longer ``...T10274701`` dispatch form).
 _STEM_ID = re.compile(r"\b(20\d{6}T\d{6}\d*)\b")
 
-#: Fields in a change's ``.openspec.yaml`` that may cite the tracker that prompted
-#: it. ``requested_by`` is FREE TEXT naming whatever motivated the change — a
-#: survey, an incident relay, or an SCR — so it is a usable hint and NOT a backlink.
-#: See :func:`find_change_citing` for the measured consequence.
-CITATION_FIELDS: tuple[str, ...] = ("requested_by", "scr", "tracker", "origin")
+#: The DECLARED tracker backlink (task 1.4, design D8). A change's
+#: ``.openspec.yaml`` records here, and ONLY here, the tracker stem(s) it answers.
+#: A string or a list of strings.
+#:
+#: This field's only meaning is that link, which is the whole point: the derivation
+#: reads nothing else. ``requested_by`` keeps its free-text motivation role and is
+#: NEVER read as a link — measured, only 14 of 42 pending trackers could be linked
+#: through it, and those resolved because the SCR happened to BE the cited
+#: motivator rather than because a link existed (20261210T105903).
+TRACKER_BACKLINK_FIELD = "answers_trackers"
+
+#: Free-text fields that must NOT be read as a link, named so the prohibition is
+#: greppable rather than merely absent. Reading any of these would re-create the
+#: coincidence this field replaces, and D8 rejects it explicitly: a derivation that
+#: depends on prose breaks the first time an author writes prose, invisibly.
+NOT_A_LINK_FIELDS: tuple[str, ...] = ("requested_by", "origin", "outcome")
 
 
-def find_change_citing(stem: str, changes_dir: Path) -> tuple[str, bool] | None:
-    """The change whose ``.openspec.yaml`` cites *stem*: ``(slug, archived)`` or None.
+def declared_trackers(change: Mapping[str, Any]) -> tuple[str, ...]:
+    """The tracker stems a change DECLARES it answers (task 1.4).
 
-    Single-homed here because a tracker names no change and a change declares no
-    tracker, so EVERY consumer otherwise builds this reverse index itself — which is
-    the duplicated-derivation shape design D3 forbids (plugin 2.4 and cli 3.1 would
-    be two answers about one tracker).
+    Reads :data:`TRACKER_BACKLINK_FIELD` from a parsed ``.openspec.yaml`` mapping and
+    normalises the string-or-list form to a tuple. Exposed rather than left private
+    because the alternative is each consumer re-implementing that normalisation —
+    three copies of one parse, which is the drift shape design D3 forbids. Empty
+    tuple when the field is absent, empty, or not a string/list of strings.
 
-    **Measured coverage on this program's live corpus, 2026-12-10 — read this before
-    relying on it.** Of 42 unacked trackers (19 ``spec-change-request`` +
-    23 ``spec-approval-pending``), only 14 are resolvable this way: 6 SCRs and 8
-    approval-pendings. The other 28 are cited by no change at all.
+    Does NOT validate that the stems exist. A declared link to a tracker nobody filed
+    is a different defect from a missing declaration, and conflating them would make
+    the second invisible.
+    """
+    declared = change.get(TRACKER_BACKLINK_FIELD)
+    values = [declared] if isinstance(declared, str) else declared
+    if not isinstance(values, list):
+        return ()
+    return tuple(v.strip() for v in values if isinstance(v, str) and v.strip())
 
-    The reason is not missing data, it is the wrong field. ``requested_by`` records
-    what MOTIVATED a change, not which tracker is waiting on it:
-    ``archive/2026-10-01-shared-logic-single-home`` is archived with its tracker
-    ``20260920T212927`` still unacked, and its ``requested_by`` cites the two agent
-    surveys (``20260920T211415``, ``20260920T211539``) that prompted the work. The
-    tracker stem appears nowhere. Where this function does resolve a tracker, it is
-    because the SCR happened to BE the cited motivator — a coincidence, not a link.
 
-    So a None here means "no declared link", never "this tracker is live". Callers
-    MUST leave such a tracker visible rather than treat an unresolvable one as
-    closable — retiring a row on a guess is the failure this change exists to
-    prevent, one direction over.
+def find_change_declaring(stem: str, changes_dir: Path) -> tuple[str, bool] | None:
+    """The change DECLARING *stem* in :data:`TRACKER_BACKLINK_FIELD`, or None.
+
+    Task 1.4 / design D8. Reads that field and nothing else: not ``requested_by``,
+    not any other free text, and never a similarity match between a tracker's
+    subject and a change's name (D9 forbids the latter outright, because a wrong
+    retirement is undetectable by construction — nobody goes looking for a row that
+    is gone).
+
+    Single-homed here because a tracker names no change and a change declares one
+    in exactly one place, so every consumer otherwise re-derives the reverse index
+    and they drift (design D3).
+
+    **This replaced a free-text scan, and the replacement LOSES links.** The old
+    implementation read ``requested_by`` and resolved 14 of 42 pending trackers on
+    this program's bus — by coincidence, where the SCR happened to be the cited
+    motivator. Those 14 now come back :data:`UNEVALUATED` until the backlink is
+    declared or backfilled, which is the honest state: the link was never recorded.
+    D8 rules the backfill explicitly NOT a ship blocker.
     """
     stem_id_match = _STEM_ID.search(stem)
     if stem_id_match is None:
@@ -336,20 +397,44 @@ def find_change_citing(stem: str, changes_dir: Path) -> tuple[str, bool] | None:
         openspec = folder / ".openspec.yaml"
         if not openspec.is_file() or openspec_is_unreadable(openspec):
             continue
-        try:
-            text = openspec.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        declared = read_openspec(openspec).get(TRACKER_BACKLINK_FIELD)
+        if not _declares(declared, stem_id):
             continue
-        if stem_id in set(_STEM_ID.findall(text)):
-            name = folder.name
-            if archived:
-                m = _ARCHIVE_DIR.match(name)
-                name = m.group("slug") if m else name
-            return name, archived
+        name = folder.name
+        if archived:
+            m = _ARCHIVE_DIR.match(name)
+            name = m.group("slug") if m else name
+        return name, archived
     return None
 
 
-def _unparseable_citing(stem_id: str, changes_dir: Path) -> str | None:
+def _declares(declared: Any, stem_id: str) -> bool:
+    """Whether a declared backlink value names *stem_id*.
+
+    Accepts a bare string or a list of them. A declared value is matched on its OWN
+    stem id, so a full stem and its id both work and a caller cannot accidentally
+    match on surrounding prose — the field is not prose, and this keeps it that way
+    even if someone writes a sentence into it.
+    """
+    values = [declared] if isinstance(declared, str) else declared
+    if not isinstance(values, list):
+        return False
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        m = _STEM_ID.search(value)
+        if m is not None and m.group(1) == stem_id:
+            return True
+    return False
+
+
+#: Retained name for the declared-link lookup. plugin imports this; the behaviour
+#: changed under it (declared field only, never free text) rather than the name,
+#: so a consumer keeps working and inherits the prohibition for free.
+find_change_citing = find_change_declaring
+
+
+def _unparseable_declaring(stem_id: str, changes_dir: Path) -> str | None:
     """A change whose ``.openspec.yaml`` MENTIONS *stem_id* but does not parse.
 
     :func:`find_change_citing` skips unreadable metadata, which is right for it —
@@ -371,7 +456,10 @@ def _unparseable_citing(stem_id: str, changes_dir: Path) -> str | None:
             text = openspec.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if stem_id in set(_STEM_ID.findall(text)):
+        # Only a mention inside the declared-backlink LINE counts; a stem appearing
+        # in free text elsewhere in a broken file is not a declaration.
+        declares = any(TRACKER_BACKLINK_FIELD in ln and stem_id in ln for ln in text.splitlines())
+        if declares:
             name = folder.name
             if archived:
                 m = _ARCHIVE_DIR.match(name)
@@ -394,39 +482,43 @@ def _candidate_folders(changes_dir: Path) -> list[tuple[Path, bool]]:
 
 
 def resolve_tracker_by_stem(stem: str, changes_dir: Path) -> TrackerResolution:
-    """Resolve a tracker from its own stem, via :func:`find_change_citing`.
+    """Resolve a tracker from its own stem, via :func:`find_change_declaring`.
 
     The convenience both consumers want, with the unlinkable case handled ONCE and
-    conservatively: no declared link means :data:`LIVE`, flagged
-    :attr:`TrackerResolution.unverifiable`, and :func:`write_system_resolution` will
-    refuse it. A queue row that cannot be traced to a change stays in the queue.
+    conservatively (tasks 1.4 and 1.5). A tracker whose change cannot be IDENTIFIED
+    returns :data:`UNEVALUATED` with a :attr:`TrackerResolution.cause`, never
+    :data:`LIVE` — "we did not manage to judge this" is a different claim from "we
+    judged it and it is still open", and :func:`write_system_resolution` refuses
+    both. A queue row that cannot be traced to a change stays in the queue, and a
+    surface can now say how many and why.
 
-    **A LIVE verdict from THIS entry point is always unverifiable, structurally.**
-    Noted because it is easy to misread a count as a finding (I did, and said so to
-    spec-agent). A tracker that links to an existing change folder is
-    :data:`SATISFIED` by design — D3 defines satisfied as "the change folder exists,
-    the approval happened however it came to be recorded" — so a tracker for an
-    IN-FLIGHT change retires too. Reaching LIVE-and-verifiable here would need the
-    cited folder to vanish between the lookup and the resolve. Therefore "zero
-    trackers are genuinely live" is a tautology of this path, not a measurement of
-    the corpus; the informative numbers are how many RETIRE versus how many are
-    unverifiable. Found by plugin-agent reading this path for 2.4.
+    **A LIVE verdict from THIS entry point remains structurally unreachable.**
+    A tracker that links to an existing change folder is :data:`SATISFIED` by design
+    — D3 defines satisfied as "the change folder exists, the approval happened
+    however it came to be recorded" — so a tracker for an IN-FLIGHT change retires
+    too. Noted because it is easy to misread a count as a finding (I did, and said
+    so to spec-agent): "zero trackers are genuinely live" is a tautology of this
+    path, not a measurement of the corpus. The informative numbers are how many
+    RETIRE versus how many are UNEVALUATED, and 1.5 exists to make the second one
+    sayable. Found by plugin-agent reading this path for 2.4.
     """
-    found = find_change_citing(stem, changes_dir)
+    found = find_change_declaring(stem, changes_dir)
     if found is not None:
         return resolve_tracker(found[0], changes_dir)
 
     # Distinguish "nothing declares this" from "something does and will not parse".
-    # Both refuse to resolve, but they send an operator to different fixes.
+    # Both refuse to resolve; they send an operator to different fixes, and 1.5
+    # requires the cause be available rather than inferred from the prose.
     stem_id_match = _STEM_ID.search(stem)
     if stem_id_match is not None:
-        broken = _unparseable_citing(stem_id_match.group(1), changes_dir)
+        broken = _unparseable_declaring(stem_id_match.group(1), changes_dir)
         if broken is not None:
             return TrackerResolution(
                 change=broken,
-                verdict=LIVE,
+                verdict=UNEVALUATED,
+                cause=CAUSE_UNREADABLE_METADATA,
                 evidence=(
-                    f"change {broken!r} mentions this tracker but its .openspec.yaml "
+                    f"change {broken!r} names this tracker but its .openspec.yaml "
                     "does not parse — cannot verify its stage; refusing to resolve "
                     "(fail closed)"
                 ),
@@ -435,10 +527,12 @@ def resolve_tracker_by_stem(stem: str, changes_dir: Path) -> TrackerResolution:
 
     return TrackerResolution(
         change=stem,
-        verdict=LIVE,
+        verdict=UNEVALUATED,
+        cause=CAUSE_NO_DECLARED_LINK,
         evidence=(
-            "no change declares this tracker — cannot verify which change it "
-            "refers to; refusing to resolve (fail closed)"
+            f"no change declares this tracker in {TRACKER_BACKLINK_FIELD!r} — the "
+            "link is not recorded anywhere, and motivation text is not a link; "
+            "refusing to resolve (fail closed)"
         ),
         unverifiable=True,
     )

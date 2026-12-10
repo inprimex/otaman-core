@@ -13,17 +13,22 @@ from pathlib import Path
 import pytest
 
 from otaman_core.tracker_resolution import (
+    CAUSE_NO_DECLARED_LINK,
+    CAUSE_UNREADABLE_METADATA,
     HUMAN_ACK_SUFFIX,
     LIVE,
     RETIRING_VERDICTS,
     SATISFIED,
     SYSTEM_RESOLUTION_SUFFIX,
     TERMINAL,
+    UNEVALUATED,
+    UNEVALUATED_CAUSES,
     VERDICTS,
     TrackerResolution,
     TrackerResolutionError,
     find_archive_folder,
     find_change_citing,
+    find_change_declaring,
     human_ack_path,
     is_human_acked,
     is_lifecycle_resolved,
@@ -38,8 +43,19 @@ from otaman_core.tracker_resolution import (
 
 
 def _change(
-    changes: Path, slug: str, *, stage: str | None = None, cites: str | None = None
+    changes: Path,
+    slug: str,
+    *,
+    stage: str | None = None,
+    cites: str | None = None,
+    answers: str | list[str] | None = None,
 ) -> Path:
+    """A change folder. ``answers`` DECLARES the backlink; ``cites`` only motivates.
+
+    Both are offered on purpose: ``cites`` writes free-text ``requested_by``, which
+    task 1.4 forbids reading as a link, so fixtures using it are now the NEGATIVE
+    case (the spec's "motivation text is not a link" scenario).
+    """
     d = changes / slug
     d.mkdir(parents=True)
     lines = []
@@ -47,18 +63,36 @@ def _change(
         lines.append(f"stage: {stage}")
     if cites:
         lines.append(f"requested_by: spec-agent (SCR {cites}, filed 2026-10-11)")
+    if answers is not None:
+        if isinstance(answers, str):
+            lines.append(f"answers_trackers: {answers}")
+        else:
+            lines.append("answers_trackers:")
+            lines.extend(f"  - {a}" for a in answers)
     if lines:
         (d / ".openspec.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return d
 
 
-def _archived(changes: Path, date: str, slug: str, *, cites: str | None = None) -> Path:
+def _archived(
+    changes: Path,
+    date: str,
+    slug: str,
+    *,
+    cites: str | None = None,
+    answers: str | None = None,
+) -> Path:
     d = changes / "archive" / f"{date}-{slug}"
     d.mkdir(parents=True)
+    lines = []
+    if cites or answers:
+        lines.append("stage: archived")
     if cites:
-        (d / ".openspec.yaml").write_text(
-            f"stage: archived\nrequested_by: cli-agent survey {cites}\n", encoding="utf-8"
-        )
+        lines.append(f"requested_by: cli-agent survey {cites}")
+    if answers:
+        lines.append(f"answers_trackers: {answers}")
+    if lines:
+        (d / ".openspec.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return d
 
 
@@ -216,10 +250,11 @@ class TestD5Floor:
             with pytest.raises(TrackerResolutionError, match="read as a human decision"):
                 system_resolution_path(tmp_path, stem)
 
-    def test_live_is_not_a_retiring_verdict(self):
+    def test_only_terminal_and_satisfied_retire(self):
         assert LIVE not in RETIRING_VERDICTS
+        assert UNEVALUATED not in RETIRING_VERDICTS, "an unjudged tracker must never retire"
         assert set(RETIRING_VERDICTS) == {TERMINAL, SATISFIED}
-        assert set(VERDICTS) == {TERMINAL, SATISFIED, LIVE}
+        assert set(VERDICTS) == {TERMINAL, SATISFIED, LIVE, UNEVALUATED}
 
 
 class TestArtifactContent:
@@ -268,47 +303,118 @@ class TestRetiredBy:
         assert retired_by(acks, "stem") == "human"
 
 
-class TestReverseLookup:
-    def test_finds_the_change_citing_a_stem(self, changes: Path):
-        _change(changes, "platform-schema-repo-ui-metadata", cites="20260708T211355")
-        assert find_change_citing("20260708T211355-core-agent-to-human", changes) == (
+class TestDeclaredLinkOnly:
+    """Task 1.4 / design D8: the link is DECLARED, never inferred."""
+
+    def test_finds_the_change_declaring_a_stem(self, changes: Path):
+        _change(changes, "platform-schema-repo-ui-metadata", answers="20260708T211355")
+        assert find_change_declaring("20260708T211355-core-agent-to-human", changes) == (
             "platform-schema-repo-ui-metadata",
             False,
         )
 
+    def test_accepts_a_list_of_declared_stems(self, changes: Path):
+        """A change may answer several trackers — 20261011T102812 exists as both types."""
+        _change(changes, "two-trackers", answers=["20261011T102747", "20261011T102812"])
+        for stem in ("20261011T102747-x", "20261011T102812-y"):
+            assert find_change_declaring(stem, changes) == ("two-trackers", False)
+
     def test_finds_an_archived_change_and_strips_the_date(self, changes: Path):
-        _archived(changes, "2026-10-06", "llm-router-backend", cites="20260622T210450")
-        assert find_change_citing("20260622T210450-x", changes) == ("llm-router-backend", True)
+        _archived(changes, "2026-10-06", "llm-router-backend", answers="20260622T210450")
+        assert find_change_declaring("20260622T210450-x", changes) == ("llm-router-backend", True)
 
-    def test_uncited_stem_yields_none(self, changes: Path):
-        _change(changes, "unrelated", cites="20260101T000000")
-        assert find_change_citing("20260920T212927-x", changes) is None
+    def test_MOTIVATION_TEXT_IS_NOT_A_LINK(self, changes: Path):
+        """The spec scenario, and the measured defect this field replaces.
 
-    def test_unlinkable_tracker_stays_live_and_unverifiable(self, changes: Path):
-        """The measured 28-of-42 case: no change declares the tracker."""
+        requested_by naming the SCR resolved 14 of 42 trackers on the live bus by
+        COINCIDENCE — the SCR happened to be the cited motivator. Reading it is now
+        forbidden (D8), so this fixture is the regression that proves we do not.
+        """
+        _change(changes, "motivated-only", stage="spec-approved", cites="20260708T211355")
+        assert find_change_declaring("20260708T211355-x", changes) is None
+        r = resolve_tracker_by_stem("20260708T211355-x", changes)
+        assert r.verdict == UNEVALUATED
+        assert r.cause == CAUSE_NO_DECLARED_LINK
+
+    def test_a_stem_in_unrelated_prose_is_not_a_link(self, changes: Path):
+        """Only the declared field counts, not a stem appearing anywhere in the file."""
+        d = _change(changes, "prose", stage="spec-approved")
+        (d / ".openspec.yaml").write_text(
+            "stage: spec-approved\noutcome: resolves what 20260708T211355 asked about\n",
+            encoding="utf-8",
+        )
+        assert find_change_declaring("20260708T211355-x", changes) is None
+
+    def test_undeclared_stem_yields_none(self, changes: Path):
+        _change(changes, "unrelated", answers="20260101T000000")
+        assert find_change_declaring("20260920T212927-x", changes) is None
+
+    def test_stem_without_a_timestamp_id_yields_none(self, changes: Path):
+        assert find_change_declaring("not-a-stem", changes) is None
+
+    def test_unparseable_candidate_is_skipped_not_fatal(self, changes: Path):
+        d = _change(changes, "broken", stage="x")
+        (d / ".openspec.yaml").write_text("x: [unclosed\n", encoding="utf-8")
+        _change(changes, "good", answers="20260708T211355")
+        assert find_change_declaring("20260708T211355-x", changes) == ("good", False)
+
+    def test_the_retained_alias_has_the_new_behaviour(self, changes: Path):
+        """plugin imports find_change_citing; it must inherit the prohibition."""
+        _change(changes, "declared", answers="20260708T211355")
+        _change(changes, "motivated", cites="20260101T000000")
+        assert find_change_citing("20260708T211355-x", changes) == ("declared", False)
+        assert find_change_citing("20260101T000000-x", changes) is None
+
+    def test_resolves_end_to_end_by_stem(self, changes: Path):
+        _archived(changes, "2026-09-17", "ratify-spec-approve-split", answers="20260913T214128")
+        r = resolve_tracker_by_stem("20260913T214128-spec-agent-to-human", changes)
+        assert r.verdict == TERMINAL
+        assert r.cause is None
+
+
+class TestUnevaluatedIsADistinctOutcome:
+    """Task 1.5: a third outcome, not resolved and not still-pending."""
+
+    def test_unlinkable_tracker_is_unevaluated_with_a_cause(self, changes: Path):
         r = resolve_tracker_by_stem("20260920T212927-spec-agent-to-human", changes)
-        assert r.verdict == LIVE
+        assert r.verdict == UNEVALUATED
+        assert r.cause == CAUSE_NO_DECLARED_LINK
+        assert not r.retires
         assert r.unverifiable
-        assert "no change declares this tracker" in r.evidence
+        assert "answers_trackers" in r.evidence
+        assert "motivation text is not a link" in r.evidence
 
-    def test_unlinkable_tracker_is_never_written(self, changes: Path, tmp_path: Path):
+    def test_unevaluated_is_never_written(self, changes: Path, tmp_path: Path):
         r = resolve_tracker_by_stem("20260920T212927-x", changes)
         with pytest.raises(TrackerResolutionError):
             write_system_resolution(tmp_path / "acks", "20260920T212927-x", r)
 
-    def test_resolves_end_to_end_by_stem(self, changes: Path):
-        _archived(changes, "2026-09-17", "ratify-spec-approve-split", cites="20260913T214128")
-        r = resolve_tracker_by_stem("20260913T214128-spec-agent-to-human", changes)
-        assert r.verdict == TERMINAL
+    def test_the_cause_is_machine_readable_not_prose(self, changes: Path):
+        """A surface groups by cause without regexing evidence (1.5's 'available')."""
+        d = _change(changes, "broken", stage="x")
+        (d / ".openspec.yaml").write_text(
+            "answers_trackers: 20261011T102747\nstage: [unclosed\n", encoding="utf-8"
+        )
+        by_cause: dict[str, int] = {}
+        for stem in ("20261011T102747-a", "20260101T000000-b", "20260102T000000-c"):
+            r = resolve_tracker_by_stem(stem, changes)
+            assert r.cause in UNEVALUATED_CAUSES
+            by_cause[r.cause] = by_cause.get(r.cause, 0) + 1
+        assert by_cause == {CAUSE_UNREADABLE_METADATA: 1, CAUSE_NO_DECLARED_LINK: 2}
 
-    def test_stem_without_a_timestamp_id_yields_none(self, changes: Path):
-        assert find_change_citing("not-a-stem", changes) is None
+    def test_an_unevaluated_verdict_without_a_cause_is_refused(self):
+        with pytest.raises(TrackerResolutionError, match="needs a cause"):
+            TrackerResolution(change="c", verdict=UNEVALUATED, evidence="x")
 
-    def test_unparseable_candidate_is_skipped_not_fatal(self, changes: Path):
-        d = _change(changes, "broken")
-        (d / ".openspec.yaml").write_text("x: [unclosed\n", encoding="utf-8")
-        _change(changes, "good", cites="20260708T211355")
-        assert find_change_citing("20260708T211355-x", changes) == ("good", False)
+    def test_a_cause_on_a_non_unevaluated_verdict_is_refused(self):
+        with pytest.raises(TrackerResolutionError, match="only meaningful"):
+            TrackerResolution(
+                change="c", verdict=TERMINAL, evidence="x", cause=CAUSE_NO_DECLARED_LINK
+            )
+
+    def test_retiring_verdicts_carry_no_cause(self, changes: Path):
+        _archived(changes, "2026-10-06", "done", answers="20260622T210450")
+        assert resolve_tracker_by_stem("20260622T210450-x", changes).cause is None
 
 
 class TestEvidenceIsHonestAboutWhyItRefused:
@@ -326,11 +432,12 @@ class TestEvidenceIsHonestAboutWhyItRefused:
         d = changes / "broken-change"
         d.mkdir(parents=True)
         (d / ".openspec.yaml").write_text(
-            "stage: [unclosed\nrequested_by: spec-agent (SCR 20261011T102747)\n",
+            "stage: [unclosed\nanswers_trackers: 20261011T102747\n",
             encoding="utf-8",
         )
         r = resolve_tracker_by_stem("20261011T102747-spec-agent-to-human", changes)
-        assert r.verdict == LIVE
+        assert r.verdict == UNEVALUATED
+        assert r.cause == CAUSE_UNREADABLE_METADATA
         assert r.unverifiable
         assert "broken-change" in r.evidence
         assert "does not parse" in r.evidence
@@ -339,23 +446,23 @@ class TestEvidenceIsHonestAboutWhyItRefused:
             write_system_resolution(tmp_path / "acks", "20261011T102747-x", r)
 
     def test_genuinely_absent_still_says_so(self, changes: Path):
-        r = resolve_tracker_by_stem("20260101T000000-nobody-cites-me", changes)
+        r = resolve_tracker_by_stem("20260101T000000-nobody-declares-me", changes)
         assert "no change declares this tracker" in r.evidence
-        assert r.unverifiable
+        assert r.cause == CAUSE_NO_DECLARED_LINK
 
-    def test_a_parseable_citation_is_unaffected(self, changes: Path):
-        _change(changes, "fine", stage="spec-approved", cites="20261011T102747")
+    def test_a_parseable_declaration_is_unaffected(self, changes: Path):
+        _change(changes, "fine", stage="spec-approved", answers="20261011T102747")
         r = resolve_tracker_by_stem("20261011T102747-x", changes)
         assert r.verdict == SATISFIED
 
-    def test_live_from_the_by_stem_path_is_always_unverifiable(self, changes: Path):
-        """The structural property: a linked tracker retires, so LIVE means 'cannot tell'.
+    def test_live_is_structurally_unreachable_from_the_by_stem_path(self, changes: Path):
+        """A linked tracker retires; an unlinked one is UNEVALUATED. Neither is LIVE.
 
-        Guards the docstring claim. If someone makes LIVE-and-verifiable reachable
-        here, the count a surface reports stops being a tautology and this test says so.
+        Guards the docstring claim. If someone makes LIVE reachable here, a count a
+        surface reports stops being a tautology, and this test says so.
         """
-        _change(changes, "in-flight", stage="spec-approved", cites="20260622T210351")
+        _change(changes, "in-flight", stage="spec-approved", answers="20260622T210351")
         assert resolve_tracker_by_stem("20260622T210351-x", changes).verdict == SATISFIED
         for stem in ("20260101T000000-absent", "20260102T000000-also-absent"):
             r = resolve_tracker_by_stem(stem, changes)
-            assert r.verdict == LIVE and r.unverifiable
+            assert r.verdict == UNEVALUATED and r.unverifiable
