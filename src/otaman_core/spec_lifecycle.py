@@ -506,6 +506,84 @@ def check_merge_gate(
     return _decide("merge", policy, violations)
 
 
+#: The surfaces a human attestation can be made through (task 1.4). Exposed as a
+#: CORE constant so cli does not spell them locally — seam 3.1 asserts the cli side
+#: reads these rather than its own copy.
+#:
+#: ``console`` is the interactive TUI (``otaman -i``); ``cli`` is a terminal verb
+#: (``otaman ratify``, ``otaman approve``).
+ATTESTATION_SURFACES: tuple[str, ...] = ("console", "cli")
+
+#: The canonical way a surface is recorded inside ``approved_by``: ``via <surface>``.
+SURFACE_MARKER = "via"
+
+#: Legacy spellings measured in this program's live records, mapped to the canonical
+#: surface. See :func:`attestation_surface` for why these are normalised rather
+#: than rejected.
+_LEGACY_SURFACE_SPELLINGS: dict[str, str] = {
+    "otaman -i": "console",
+    "console": "console",
+    "otaman approve on the terminal": "cli",
+    "otaman approve": "cli",
+    "otaman ratify": "cli",
+    "cli": "cli",
+    "terminal": "cli",
+}
+
+
+def attestation_surface(approved_by: Any) -> str | None:
+    """Which surface made this attestation, or ``None`` if it does not say.
+
+    **D3 ruled here, as the design delegated it to core (task 1.3).** The shape is a
+    STRING carrying a ``via <surface>`` token, not a structured ``surface:`` field
+    inside ``approved_by``. Three reasons, in the order that decided it:
+
+    1. **The data already does this.** Measured across this program's change
+       records: 84 carry an ``approved_by``, and 62 of those ALREADY name a surface
+       inside it — in five spellings (``via otaman -i`` x32, ``confirmed via
+       otaman -i`` x12, ``confirmed in otaman -i`` x3, ``via otaman approve on the
+       terminal``, ``via console``). "Commit record only" would have discarded a
+       fact that is already recorded, and would have contradicted live practice.
+    2. **The field is parsed as a string by every gate.** :func:`has_approval`
+       requires ``isinstance(str)``, and :func:`_ratifier_from_marker` already
+       parses a ``ratified: <who> — <reason>`` convention out of it. Making the
+       value a mapping is a format change against every reader, for a fact the
+       string can carry.
+    3. **Distinguishability was the requirement, not structure.** Canon fixes that a
+       reader can tell a console approval from a CLI one. Five prose spellings do
+       not satisfy that mechanically; one token does.
+
+    Legacy spellings are NORMALISED rather than refused, because the 62 existing
+    records are history — refusing them would make a correct past attestation read
+    as malformed, and the gates would start failing on records nobody can rewrite.
+    An unrecognised surface yields ``None`` ("does not say"), never a guess.
+    """
+    if not isinstance(approved_by, str):
+        return None
+    text = approved_by.strip().lower()
+    for phrase, surface in sorted(_LEGACY_SURFACE_SPELLINGS.items(), key=lambda kv: -len(kv[0])):
+        if phrase in text:
+            return surface
+    return None
+
+
+def format_attestation(who: str, *, surface: str, at: str) -> str:
+    """Render an ``approved_by`` value naming who, when, and through which surface.
+
+    The one writer for the canonical form, so no caller composes the string and no
+    caller may record a surface it did not use (canon's second clause): an unknown
+    surface is refused here rather than written and discovered later.
+    """
+    if surface not in ATTESTATION_SURFACES:
+        raise SpecLifecycleError(
+            f"unknown attestation surface {surface!r}; known surfaces are "
+            f"{list(ATTESTATION_SURFACES)}"
+        )
+    if not who or not who.strip():
+        raise SpecLifecycleError("an attestation must name who made it")
+    return f"{who.strip()} (spec-approved {at}, {SURFACE_MARKER} {surface})"
+
+
 def _ratifier_from_marker(approved_by: Any) -> str | None:
     """Extract the ratifier from an ``approved_by`` ratified marker, or ``None``.
 
