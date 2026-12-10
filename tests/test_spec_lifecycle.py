@@ -861,3 +861,79 @@ class TestAttestationSurface:
         value = format_attestation("roman", surface="console", at="2026-12-10T20:30:00Z")
         assert isinstance(value, str)
         assert has_approval({"approved_by": value})
+
+
+class TestTheAttestationWriterTakesItsSurface:
+    """The hardcoded console, found by cli-agent reading core (20261210T210034).
+
+    apply_spec_approved recorded `via otaman -i` for EVERY approval, so an approval
+    made with `otaman spec approve` on the terminal recorded the console. No task
+    text pointed at that line. It is the exact falsehood this change exists to
+    remove, in the function whose docstring claims to be the one writer — and core
+    #146 made it worse by adding a second writer WITH a surface parameter.
+    """
+
+    @staticmethod
+    def _approver():
+        from otaman_core.human_roster import HumanRosterEntry
+
+        return HumanRosterEntry(name="roman", email="roman@inprimex.com", roles=["approver"])
+
+    def test_the_hardcoded_console_is_GONE(self):
+        """The regression. A CLI approval must not say console."""
+        from otaman_core.spec_lifecycle import apply_spec_approved
+
+        out = apply_spec_approved({}, self._approver(), attested_at="2026-12-10T21:00:00Z")
+        assert "otaman -i" not in out["approved_by"]
+
+    def test_a_cli_approval_records_cli(self):
+        from otaman_core.spec_lifecycle import apply_spec_approved, attestation_surface
+
+        out = apply_spec_approved(
+            {}, self._approver(), attested_at="2026-12-10T21:00:00Z", surface="cli"
+        )
+        assert attestation_surface(out["approved_by"]) == "cli"
+
+    def test_a_console_approval_records_console(self):
+        from otaman_core.spec_lifecycle import apply_spec_approved, attestation_surface
+
+        out = apply_spec_approved({}, self._approver(), surface="console")
+        assert attestation_surface(out["approved_by"]) == "console"
+
+    def test_an_unmigrated_caller_records_SILENCE_not_a_guess(self):
+        """Optional on purpose: a lie becomes an absence while cli migrates."""
+        from otaman_core.spec_lifecycle import apply_spec_approved, attestation_surface
+
+        out = apply_spec_approved({}, self._approver())
+        assert attestation_surface(out["approved_by"]) is None
+
+    def test_an_unknown_surface_is_refused_here_too(self):
+        """Both writers refuse it; one of them refusing would be the two-writer bug."""
+        from otaman_core.spec_lifecycle import SpecLifecycleError, apply_spec_approved
+
+        with pytest.raises(SpecLifecycleError, match="unknown attestation surface"):
+            apply_spec_approved({}, self._approver(), surface="telepathy")
+
+    def test_the_gate_honored_fields_are_unchanged(self):
+        """Parameterising the surface must not disturb what the gates read."""
+        from otaman_core.spec_lifecycle import apply_spec_approved, has_approval
+
+        out = apply_spec_approved({}, self._approver(), surface="cli")
+        assert out["stage"] == "spec-approved"
+        assert out["spec_approved_by"] == "roman"
+        assert has_approval(out)
+
+    def test_both_writers_agree_on_the_format(self):
+        """One format, two entry points — they must produce the same readable token."""
+        from otaman_core.spec_lifecycle import (
+            apply_spec_approved,
+            attestation_surface,
+            format_attestation,
+        )
+
+        at = "2026-12-10T21:00:00Z"
+        for surface in ("console", "cli"):
+            via_writer = apply_spec_approved({}, self._approver(), attested_at=at, surface=surface)
+            via_format = format_attestation("roman", surface=surface, at=at)
+            assert via_writer["approved_by"] == via_format
+            assert attestation_surface(via_format) == surface

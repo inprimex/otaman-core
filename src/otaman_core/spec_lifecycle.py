@@ -823,6 +823,7 @@ def apply_spec_approved(
     approver: HumanRosterEntry,
     *,
     attested_at: str | None = None,
+    surface: str | None = None,
 ) -> dict[str, Any]:
     """Return ``change_dict`` advanced to ``spec-approved`` with the approver recorded.
 
@@ -838,12 +839,40 @@ def apply_spec_approved(
     Pure — returns a new dict, does not mutate the input, records the identity only,
     never artifact content. ``attested_at`` is a caller-supplied timestamp (core keeps
     no clock); omitted, the marker simply carries no time.
+
+    **``surface`` — and the lie it replaces.** This writer hardcoded
+    ``via otaman -i`` for every approval, so an approval made with
+    ``otaman spec approve`` on the terminal recorded the CONSOLE. Found by cli-agent
+    (20261210T210034) reading core rather than the task list: no task text pointed
+    at this line, and their 2.1 named only the commit-message half in their own
+    repo. It is the exact falsehood human-attestation-integrity exists to remove,
+    sitting in the function whose own docstring claims to be the one writer.
+
+    Worse, core #146 added :func:`format_attestation` WITH a surface parameter and
+    left this writer hardcoding — so for one commit there were two writers, which
+    design D2 forbids by name. Parameterising here is D2's own remedy: one writer,
+    the invoking surface passed in.
+
+    ``surface`` is optional so a caller that has not yet been migrated records NO
+    surface rather than a WRONG one — silence is honest, and it turns a lie into an
+    absence while cli migrates (their 2.4). An unknown surface is refused outright;
+    a caller may not record a surface it did not use.
     """
     out = dict(change_dict)
     out["stage"] = SPEC_APPROVED_STAGE
     out["spec_approved_by"] = approver.name
     when = f" {attested_at}" if attested_at else ""
-    out["approved_by"] = f"{approver.name} (spec-approved{when}, via otaman -i)"
+    if surface is not None:
+        if surface not in ATTESTATION_SURFACES:
+            raise SpecLifecycleError(
+                f"unknown attestation surface {surface!r}; known surfaces are "
+                f"{list(ATTESTATION_SURFACES)}"
+            )
+        out["approved_by"] = f"{approver.name} (spec-approved{when}, {SURFACE_MARKER} {surface})"
+    else:
+        # A caller that does not say is recorded as NOT SAYING. Silence is honest;
+        # the hardcoded console was not (see the docstring).
+        out["approved_by"] = f"{approver.name} (spec-approved{when})"
     return out
 
 
