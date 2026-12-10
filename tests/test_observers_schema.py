@@ -68,6 +68,20 @@ class TestDriftGuard:
         """`triggers` must stay OPTIONAL — required: [role, triggers] was the defect."""
         assert _observer_map_branch()["required"] == ["role"]
 
+    def test_the_enum_has_no_kind_outside_emittable(self):
+        """Gate 5.5 against the SCHEMA, not just the constant (task 1.3 / D4).
+
+        The drift guard above asserts enum == TRIGGER_KINDS. This asserts the stronger
+        property the gate actually wants: nothing declarable is unemittable. Both are
+        needed — the first catches a copy drifting, this catches both copies agreeing
+        on a kind that can never fire.
+        """
+        from otaman_core.observers import EMITTABLE_KINDS
+
+        enum = _observer_map_branch()["properties"]["triggers"]["items"]["enum"]
+        assert set(enum) == set(EMITTABLE_KINDS)
+        assert "pr" not in enum
+
     def test_schema_role_pattern_equals_the_core_constant(self):
         """Both branches mirror ROLE_PATTERN; a divergence splits the two validators."""
         branches = _schema()["properties"]["observers"]["items"]["oneOf"]
@@ -84,7 +98,7 @@ class TestRelaxationOnly:
     """No declaration valid before this change becomes invalid (1.1's constraint)."""
 
     def test_map_form_still_valid(self):
-        assert _errors([{"role": "cto-reviewer", "triggers": ["pr", "spec-change"]}]) == []
+        assert _errors([{"role": "cto-reviewer", "triggers": ["ci-change", "spec-change"]}]) == []
 
     def test_bare_string_now_valid(self):
         assert _errors(["cto-reviewer"]) == []
@@ -121,7 +135,10 @@ class TestBothValidatorsAgree:
         ("cto-reviewer", True),
         ({"role": "cto-reviewer"}, True),
         ({"role": "cto-reviewer", "triggers": ["code-change", "ci-change"]}, True),
-        ({"role": "cto-reviewer", "triggers": ["pr"]}, True),
+        # pr left the vocabulary in step 2/2 of observers-pr-enum-removal. The row
+        # stays with a flipped expectation rather than being deleted — it is the
+        # regression that proves the removal reached BOTH validators, not just one.
+        ({"role": "cto-reviewer", "triggers": ["pr"]}, False),
         ({"role": "cto-reviewer", "triggers": []}, False),
         ({"role": "cto-reviewer", "triggers": ["nope"]}, False),
         ({"role": "cto-reviewer", "nope": 1}, False),
