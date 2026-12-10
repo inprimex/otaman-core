@@ -299,6 +299,18 @@ def validate_message_before_write(content: str, known_agents: set[str] | None = 
     return errors
 
 
+#: Recipients that are legal but are NOT agents in ``agents.yaml``: the human, and
+#: the broadcast pseudo-recipient. Exempt from the roster check in BOTH the ``to:``
+#: and ``cc:`` paths.
+#:
+#: One home because it was briefly two. core #142 extended the roster check to
+#: ``cc:`` and inlined this tuple a second time, ten lines from the first — caught
+#: by cli-agent reading the fix (20261210T145426). Two copies of one exemption rule
+#: is the same shape as the five hardcoded ack-suffix filters, in the file that had
+#: just de-duplicated a different parse.
+NON_AGENT_RECIPIENTS: tuple[str, ...] = ("human", "all")
+
+
 def validate_message_content(
     content: str, known_agents: set[str] | None = None
 ) -> tuple[list[str], list[str]]:
@@ -464,9 +476,11 @@ def validate_message_content(
     to_field = fm.get("to", "")
 
     if known_agents:
-        if to_field and to_field not in ("all", "human"):
+        if to_field and to_field not in NON_AGENT_RECIPIENTS:
             recipients = [r.strip() for r in to_field.split(",") if r.strip()]
-            unknown = [r for r in recipients if r not in known_agents and r not in ("human", "all")]
+            unknown = [
+                r for r in recipients if r not in known_agents and r not in NON_AGENT_RECIPIENTS
+            ]
             if unknown:
                 errors.append(f"Unknown recipient agent(s): {unknown!r} (not in agents.yaml)")
 
@@ -481,7 +495,7 @@ def validate_message_content(
         cc_unknown = [
             name
             for name in cc_recipients(fm)
-            if name not in known_agents and name not in ("human", "all")
+            if name not in known_agents and name not in NON_AGENT_RECIPIENTS
         ]
         if cc_unknown:
             errors.append(
