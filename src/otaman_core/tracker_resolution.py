@@ -434,6 +434,48 @@ def _declares(declared: Any, stem_id: str) -> bool:
 find_change_citing = find_change_declaring
 
 
+def _declares_in_broken_text(text: str, stem_id: str) -> bool:
+    """Whether *text* declares *stem_id* under the backlink field, without parsing.
+
+    The file does not parse, so there is no structured value to read — but the
+    declaration still has a SHAPE, and honouring only part of it was a real gap.
+    Reported by plugin-agent before this landed (20261210T143406): the first version
+    required the field name and the stem on the SAME line, so the idiomatic form
+
+        answers_trackers:
+          - 20261011T102747
+
+    did not match, and the refusal fell back to "no change declares this tracker" —
+    exactly the false evidence core #141 existed to remove, reachable only by the
+    inline ``[...]`` form almost nobody writes by hand.
+
+    So: find the field, then read its BLOCK — the field's own line plus the indented
+    or list-shaped lines that follow, stopping at the next thing that looks like a
+    top-level key. A stem in unrelated prose elsewhere in the file still does not
+    count, which keeps this from degenerating into "the stem appears somewhere".
+
+    Erring toward detection is deliberate: the verdict is UNEVALUATED either way, so
+    a false positive costs only a more specific refusal message, while a false
+    negative costs the misleading cause this function exists to prevent.
+    """
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if TRACKER_BACKLINK_FIELD not in line:
+            continue
+        if stem_id in line:
+            return True
+        for following in lines[i + 1 :]:
+            if not following.strip():
+                continue
+            # A new top-level key ends the block; indented or list-shaped lines
+            # continue it.
+            if not following[:1].isspace() and not following.lstrip().startswith("-"):
+                break
+            if stem_id in following:
+                return True
+    return False
+
+
 def _unparseable_declaring(stem_id: str, changes_dir: Path) -> str | None:
     """A change whose ``.openspec.yaml`` MENTIONS *stem_id* but does not parse.
 
@@ -456,10 +498,7 @@ def _unparseable_declaring(stem_id: str, changes_dir: Path) -> str | None:
             text = openspec.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        # Only a mention inside the declared-backlink LINE counts; a stem appearing
-        # in free text elsewhere in a broken file is not a declaration.
-        declares = any(TRACKER_BACKLINK_FIELD in ln and stem_id in ln for ln in text.splitlines())
-        if declares:
+        if _declares_in_broken_text(text, stem_id):
             name = folder.name
             if archived:
                 m = _ARCHIVE_DIR.match(name)

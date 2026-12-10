@@ -466,3 +466,66 @@ class TestEvidenceIsHonestAboutWhyItRefused:
         for stem in ("20260101T000000-absent", "20260102T000000-also-absent"):
             r = resolve_tracker_by_stem(stem, changes)
             assert r.verdict == UNEVALUATED and r.unverifiable
+
+
+class TestTheBrokenFileScanHandlesEveryYamlShape:
+    """The gap plugin-agent found before this shipped (20261210T143406).
+
+    The first version required the field name and the stem on the SAME line, so the
+    idiomatic multi-line list fell through to "no change declares this tracker" —
+    the false evidence core #141 removed, reachable again for the shape every real
+    .openspec.yaml uses. Only the inline form worked.
+    """
+
+    STEM = "20261011T102747"
+
+    def _cause(self, changes: Path, body: str) -> str | None:
+        d = changes / "broken-change"
+        d.mkdir(parents=True)
+        (d / ".openspec.yaml").write_text(body, encoding="utf-8")
+        return resolve_tracker_by_stem(f"{self.STEM}-x", changes).cause
+
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            "answers_trackers:\n  - {stem}\n",
+            "answers_trackers: [{stem}]\n",
+            "answers_trackers: {stem}\n",
+            "answers_trackers:\n  - 20260101T000000\n  - {stem}\n",
+            "answers_trackers:\n\n  - {stem}\n",
+            "answers_trackers:\n- {stem}\n",
+        ],
+        ids=[
+            "multiline",
+            "inline",
+            "scalar",
+            "multiline-second",
+            "blank-in-block",
+            "unindented-dash",
+        ],
+    )
+    def test_every_declaration_shape_reaches_the_unreadable_cause(self, changes: Path, shape: str):
+        body = shape.format(stem=self.STEM) + "stage: [unclosed\n"
+        assert self._cause(changes, body) == CAUSE_UNREADABLE_METADATA
+
+    def test_a_stem_in_prose_elsewhere_is_still_not_a_declaration(self, changes: Path):
+        """The scan must not degenerate into 'the stem appears somewhere in the file'."""
+        body = (
+            "answers_trackers:\n  - 20260101T000000\n"
+            "stage: [unclosed\n"
+            f"outcome: resolves what {self.STEM} asked about\n"
+        )
+        assert self._cause(changes, body) == CAUSE_NO_DECLARED_LINK
+
+    def test_a_broken_file_without_the_field_is_not_a_declaration(self, changes: Path):
+        body = f"requested_by: cli-agent survey {self.STEM}\nstage: [unclosed\n"
+        assert self._cause(changes, body) == CAUSE_NO_DECLARED_LINK
+
+    def test_the_block_ends_at_the_next_top_level_key(self, changes: Path):
+        """A stem under a LATER key is not inside this field's block."""
+        body = (
+            "answers_trackers:\n  - 20260101T000000\n"
+            f"origin: relayed from {self.STEM}\n"
+            "stage: [unclosed\n"
+        )
+        assert self._cause(changes, body) == CAUSE_NO_DECLARED_LINK
