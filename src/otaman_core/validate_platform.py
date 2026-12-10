@@ -28,6 +28,8 @@ try:
 except ImportError:
     jsonschema = None  # type: ignore[assignment]
 
+from otaman_core.observers import ObserversError, parse_observers
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 SCHEMA_PATH = Path(__file__).parent / "schemas" / "platform-schema.yaml"
 
@@ -158,22 +160,15 @@ def validate_builtin(config: dict[str, Any]) -> list[str]:
             if contracts.get("format") not in (None, "openapi", "jsonschema", "protobuf"):
                 errors.append("contracts.format: must be one of openapi, jsonschema, protobuf")
 
-    # Validate observers (optional)
+    # Validate observers (optional). The shape lives in otaman_core.observers —
+    # this path does NOT restate it (observers-schema-ratification 1.1/1.2). The
+    # old code here required `triggers` and refused the bare-string form, which is
+    # half of the measured contradiction this change closes (deploy 20261008T090603).
     if "observers" in config:
-        if not isinstance(config["observers"], list):
-            errors.append("'observers' must be a list")
-        else:
-            for i, obs in enumerate(config["observers"]):
-                prefix = f"observers[{i}]"
-                if not isinstance(obs, dict):
-                    errors.append(f"{prefix}: must be a mapping")
-                    continue
-                if "role" not in obs:
-                    errors.append(f"{prefix}: missing required field 'role'")
-                if "triggers" not in obs:
-                    errors.append(f"{prefix}: missing required field 'triggers'")
-                elif not isinstance(obs["triggers"], list) or len(obs["triggers"]) == 0:
-                    errors.append(f"{prefix}.triggers: must be a non-empty list")
+        try:
+            parse_observers(config)
+        except ObserversError as exc:
+            errors.append(str(exc))
 
     # Validate communication (optional)
     if "communication" in config:

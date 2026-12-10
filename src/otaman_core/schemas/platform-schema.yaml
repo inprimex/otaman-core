@@ -136,29 +136,45 @@ properties:
 
   observers:
     type: array
+    description: >-
+      An observer is a bare role name, or a map with `role` and an optional
+      `triggers` list. The bare string is exact sugar for `{role: <name>}`.
+      An ABSENT `triggers` means every kind; an explicitly EMPTY `triggers`
+      is an error, not a silent subscription to nothing.
+      Canonical home: otaman_core.observers (TRIGGER_KINDS). The enum below
+      mirrors that constant and tests/test_observers_schema.py fails if the
+      two drift — do not edit one without the other.
+      (observers-schema-ratification 1.1/1.2, design D1-D2.)
     items:
-      type: object
-      required: [role, triggers]
-      additionalProperties: false
-      properties:
-        role:
-          type: string
+      oneOf:
+        - type: string
+          description: "Bare role name — sugar for {role: <name>}, subscribed to all kinds"
           pattern: "^[a-z][a-z0-9-]{1,63}$"
-        triggers:
-          type: array
-          minItems: 1
-          items:
-            type: string
-            enum:
-              - pr
-              - spec-change
-              - architecture-change
-              - dependency-update
-              - auth-change
-              - infra-change
-              - dockerfile-change
-              - ci-change
-              - code-change
+        - type: object
+          required: [role]
+          additionalProperties: false
+          properties:
+            role:
+              type: string
+              pattern: "^[a-z][a-z0-9-]{1,63}$"
+            triggers:
+              type: array
+              description: >-
+                Omit entirely to subscribe to every kind. `minItems: 1` makes an
+                explicitly empty list a validation error (design D2).
+              minItems: 1
+              items:
+                type: string
+                enum:
+                  - pr
+                  - spec-change
+                  - architecture-change
+                  - dependency-update
+                  - auth-change
+                  - infra-change
+                  - dockerfile-change
+                  - ci-change
+                  - code-change
 
   communication:
     type: object
