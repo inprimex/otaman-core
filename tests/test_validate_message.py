@@ -835,3 +835,68 @@ class TestCCRecipientsAreValidatedToo:
     def test_no_known_agents_means_no_recipient_check_at_all(self):
         """Unchanged behaviour: the check is gated on a roster being supplied."""
         assert validate_message_content(self._msg("cc: [spec-azgent]\n"))[0] == []
+
+
+class TestTheRecipientExemptionHasONEHome:
+    """`("human", "all")` was inlined twice, ten lines apart (cli-agent, 20261210T145426).
+
+    core #142 extended the roster check to `cc:` and added the second copy — in the
+    same commit that de-duplicated the string-or-list parse. Collapsed while the
+    second copy was one commit old.
+    """
+
+    def test_the_module_spells_the_exemption_once(self):
+        """The literal shape of the rule. Two copies pass every behavioural test."""
+        import ast
+        import inspect
+
+        from otaman_core import validate_message
+
+        src = inspect.getsource(validate_message)
+        tree = ast.parse(src)
+        # Count tuple literals that ARE the exemption set, excluding the constant's
+        # own assignment. AST rather than grep: a docstring naming the pair is prose,
+        # not a restatement, and only the AST tells them apart.
+        # Collect the constant's OWN tuple by identity — `continue` inside ast.walk
+        # does not prune children, so the definition would count itself. (It did,
+        # on the first run of this test.)
+        own: set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if any(getattr(t, "id", None) == "NON_AGENT_RECIPIENTS" for t in targets):
+                    for child in ast.walk(node):
+                        own.add(id(child))
+        inline = 0
+        for node in ast.walk(tree):
+            if id(node) in own:
+                continue
+            if isinstance(node, ast.Tuple):
+                values = [getattr(e, "value", None) for e in node.elts]
+                if sorted(v for v in values if isinstance(v, str)) == ["all", "human"]:
+                    inline += 1
+        assert inline == 0, (
+            f"{inline} inline copy/copies of the recipient exemption — use NON_AGENT_RECIPIENTS"
+        )
+
+    def test_both_paths_honour_it(self):
+        """Behaviour, not just shape: the exemption applies to `to:` AND `cc:`."""
+        known = {"core-agent", "spec-agent"}
+        for field, line in (
+            ("to", "to: human\ncc: [spec-agent]\n"),
+            ("cc", "to: core-agent\ncc: [human]\n"),
+        ):
+            msg = (
+                "---\nid: 20261210T145426-x\nfrom: cli-agent\n"
+                f"{line}"
+                "priority: normal\ntype: question\n"
+                "timestamp: 2026-12-10T14:54:26+00:00\nstatus: pending\n"
+                "---\n\n## Subject: test\n\nbody\n"
+            )
+            errors, _ = validate_message_content(msg, known_agents=known)
+            assert errors == [], f"{field}: human should be exempt, got {errors}"
+
+    def test_the_constant_is_what_both_checks_read(self):
+        from otaman_core.validate_message import NON_AGENT_RECIPIENTS
+
+        assert set(NON_AGENT_RECIPIENTS) == {"human", "all"}
