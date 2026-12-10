@@ -48,16 +48,14 @@ from typing import Any
 #: The eight emittable kinds are exactly what plugin's ``post-commit-hook.sh``
 #: derives at lines 54-98 (measured by plugin-agent, 20261210T102626).
 #:
-#: ``pr`` is the ninth and is NOT emittable by any consumer today — a post-commit
-#: hook has no PR event at commit time. Design D4 rules it out of the vocabulary,
-#: and task 1.3's inventory confirms nothing needs it emittable. It is carried
-#: here for exactly one more step because a PRODUCER still writes it: plugin's
-#: ``discover_repos.py:831-833`` puts ``pr`` in the default observers block of
-#: every scanned project, so deleting it here first would make freshly scanned
-#: configs fail ``otaman validate``. Removal is sequenced behind that generator
-#: fix (observers-pr-enum-removal step 1); see :data:`PENDING_REMOVAL`.
+#: ``pr`` was the ninth and is GONE (design D4, task 1.3). No consumer could emit
+#: it — a post-commit hook has no PR event at commit time — so a tenant could
+#: declare an observer that was correct, silent and undiagnosable. The inventory
+#: found no surface needing it emittable; it found a PRODUCER writing it, plugin's
+#: scan generator, which stopped first (plugin #141, sequence
+#: observers-pr-enum-removal step 1/2) so that no freshly scanned config would
+#: fail ``otaman validate`` the moment this enum lost the value.
 TRIGGER_KINDS: tuple[str, ...] = (
-    "pr",
     "spec-change",
     "architecture-change",
     "dependency-update",
@@ -68,11 +66,17 @@ TRIGGER_KINDS: tuple[str, ...] = (
     "code-change",
 )
 
-#: Kinds that validate today but no consumer can emit (design D4). Declaring one
+#: Kinds that still validate but no consumer can emit (design D4). Declaring one
 #: yields a subscription that is correct, silent and undiagnosable, so validation
-#: WARNS on it while it is still accepted. Empty once the removal lands, at which
-#: point the 5.5 vocabulary-equality gate holds by construction.
-PENDING_REMOVAL: tuple[str, ...] = ("pr",)
+#: WARNS on it while it is still accepted.
+#:
+#: EMPTY as of the ``pr`` removal, which is what makes the 5.5 vocabulary-equality
+#: gate hold by construction: declarable == emittable, with nothing in between.
+#: Kept as a declared surface rather than deleted — :func:`unemittable` and its
+#: consumers (cli's doctor/validate warn branch, plugin's hook tripwire) are the
+#: mechanism for the NEXT kind that has to leave, and rebuilding that path under
+#: time pressure is how a removal becomes a silent break.
+PENDING_REMOVAL: tuple[str, ...] = ()
 
 #: The kinds a consumer can actually emit — :data:`TRIGGER_KINDS` minus what is
 #: on its way out. This is the set spec-agent's 5.5 gate asserts equal to the

@@ -166,7 +166,6 @@ properties:
               items:
                 type: string
                 enum:
-                  - pr
                   - spec-change
                   - architecture-change
                   - dependency-update

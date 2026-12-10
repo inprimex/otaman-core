@@ -13,6 +13,7 @@ import sys
 
 import pytest
 
+from otaman_core import observers as observers_mod
 from otaman_core.observers import (
     EMITTABLE_KINDS,
     PENDING_REMOVAL,
@@ -118,10 +119,22 @@ class TestScoping:
 
 
 class TestVocabulary:
-    def test_emittable_excludes_pending_removal(self):
-        assert "pr" not in EMITTABLE_KINDS
-        assert "pr" in TRIGGER_KINDS
+    def test_declarable_equals_emittable(self):
+        """Gate 5.5's assertion, core-side: no declarable kind that cannot fire.
+
+        With ``pr`` gone (task 1.3 / D4) the two sets are identical, so the gate holds
+        by construction rather than by inspection. The subtraction is kept as the
+        general form: it is what fails if a future kind is added to one side alone.
+        """
+        assert set(TRIGGER_KINDS) == set(EMITTABLE_KINDS)
+        assert PENDING_REMOVAL == ()
         assert set(TRIGGER_KINDS) - set(EMITTABLE_KINDS) == set(PENDING_REMOVAL)
+
+    def test_pr_is_no_longer_declarable(self):
+        """The removal itself. Sequenced behind plugin #141, which stopped generating it."""
+        assert "pr" not in TRIGGER_KINDS
+        with pytest.raises(ObserversError, match="unknown kind"):
+            parse_observer({"role": "reviewer", "triggers": ["pr"]})
 
     def test_emittable_is_the_eight_kinds_the_consumer_derives(self):
         """post-commit-hook.sh:54-98, measured by plugin-agent 20261210T102626."""
@@ -136,11 +149,29 @@ class TestVocabulary:
             "code-change",
         }
 
-    def test_declared_unemittable_kind_is_surfaced_not_silent(self):
-        """D4/D5: pr still validates, but doctor must be able to say it can never fire."""
-        observers = parse_observers({"observers": [{"role": "reviewer", "triggers": ["pr"]}]})
-        assert unemittable(observers) == ("pr",)
+    def test_nothing_is_unemittable_now(self):
         assert unemittable(parse_observers({"observers": ["reviewer"]})) == ()
+        assert (
+            unemittable(
+                parse_observers({"observers": [{"role": "reviewer", "triggers": ["ci-change"]}]})
+            )
+            == ()
+        )
+
+    def test_the_unemittable_MECHANISM_still_works_for_the_next_kind(self, monkeypatch):
+        """PENDING_REMOVAL is empty, not deleted — prove the path still functions.
+
+        Asserting only that the tuple is empty would retire the coverage for
+        :func:`unemittable` along with ``pr``, leaving cli's warn branch and plugin's
+        tripwire reading a surface nothing exercises. The next kind that has to leave
+        needs this path working, and rebuilding it under time pressure is how a
+        removal turns into a silent break. So: pretend a kind is on its way out.
+        """
+        monkeypatch.setattr(observers_mod, "PENDING_REMOVAL", ("ci-change",))
+        observers = parse_observers(
+            {"observers": [{"role": "reviewer", "triggers": ["ci-change"]}]}
+        )
+        assert unemittable(observers) == ("ci-change",)
 
 
 class TestShellSurface:
