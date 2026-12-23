@@ -175,6 +175,40 @@ properties:
                   - ci-change
                   - code-change
 
+  test-environment:
+    type: object
+    description: >-
+      The TCP ports this program's tests bind and the host packages they need
+      (test-environment-provisioning 1.1). OPTIONAL and additive: a program
+      without this block validates exactly as before.
+      The declaration is the ONLY input to opening a port — nothing opens a port
+      that is not declared here, and an iteration needing an undeclared one
+      states the gap and stops rather than performing a privileged action.
+      Canonical home: otaman_core.test_environment (TEST_ENVIRONMENT_KEY,
+      PORTS_FIELD, PACKAGES_FIELD). Deploy's provisioning pass reads those
+      constants rather than spelling the names (seam 4.1) — do not edit the
+      field names here without the constants.
+    additionalProperties: false
+    properties:
+      ports:
+        type: array
+        description: >-
+          Ports or inclusive ranges, e.g. [8090-8099, 9000]. Ranges are written
+          as strings ("8090-8099"); core expands them to concrete ports.
+        items:
+          oneOf:
+            - type: integer
+              minimum: 1
+              maximum: 65535
+            - type: string
+              pattern: "^[0-9]{1,5}(-[0-9]{1,5})?$"
+      packages:
+        type: array
+        description: "Host package names the tests require."
+        items:
+          type: string
+          minLength: 1
+
   communication:
     type: object
     required: [bus_path, format]
