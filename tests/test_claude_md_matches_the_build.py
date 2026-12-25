@@ -67,12 +67,25 @@ def test_claude_md_states_the_declared_python_floor(declared_floor: str) -> None
     )
 
 
-@pytest.mark.parametrize("stale", ["Python 3.8+", "Python 3.9+", "Python 3.10+"])
-def test_claude_md_states_no_lower_floor(stale: str) -> None:
-    """The cli defect exactly: a stale lower floor surviving beside a corrected one."""
-    assert stale not in CLAUDE_MD.read_text(encoding="utf-8"), (
-        f"CLAUDE.md claims {stale}, below the floor pyproject declares"
-    )
+def test_claude_md_states_no_lower_floor(declared_floor: str) -> None:
+    """A stale lower floor surviving beside a corrected one.
+
+    The forbidden set is DERIVED from ``requires-python``, not enumerated. An
+    enumerated list passes its own admission check and then quietly stops covering
+    its target: a hardcoded ``["3.8+", "3.9+", "3.10+"]`` goes vacuous the moment
+    the floor moves to 3.12, because "Python 3.11+" is not in it. That is
+    cli-agent's ``blind-check-decay`` (SCR 2026-12-10, approved 12-23), and this
+    test shipped with an instance of it in core #155 — fixed here, after
+    cli #359 fixed the same thing in the test core #155 was adapted from.
+
+    A list goes stale silently; a derivation cannot.
+    """
+    major, minor = (int(p) for p in declared_floor.lstrip(">=").split("."))
+    text = CLAUDE_MD.read_text(encoding="utf-8")
+    forbidden = [f"Python {major}.{n}+" for n in range(minor)]
+    assert forbidden, f"derivation produced nothing for floor {declared_floor!r}"
+    found = [stale for stale in forbidden if stale in text]
+    assert found == [], f"CLAUDE.md claims {found} while `requires-python = {declared_floor}`"
 
 
 def test_claude_md_names_every_os_the_matrix_runs(matrix: tuple[list[str], list[str]]) -> None:
