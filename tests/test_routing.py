@@ -219,11 +219,11 @@ class TestRoutingRequest:
 
     def test_a_bare_string_classification_is_refused(self) -> None:
         """The whole point of the move: the field is typed, not free-form."""
-        with pytest.raises(TypeError, match="must be a DataClassification"):
+        with pytest.raises(TypeError, match="must be otaman_core.routing.DataClass"):
             self._request(task_classification="phi")
 
     def test_a_plausible_but_wrong_spelling_is_refused(self) -> None:
-        with pytest.raises(TypeError, match="must be a DataClassification"):
+        with pytest.raises(TypeError, match="must be otaman_core.routing.DataClass"):
             self._request(task_classification="PHI")
 
     def test_naive_timestamp_is_refused_not_assumed_utc(self) -> None:
@@ -273,3 +273,32 @@ class TestComplianceClearedIsNotOverclaimed:
         assert not hasattr(d, "baa_signed")
         assert not hasattr(d, "dpa_signed")
         assert not hasattr(d, "data_residency")
+
+
+class TestForeignVocabularyIsNamed:
+    """A same-named class from another repo must be diagnosed, not just refused.
+
+    During the D2b window DataClassification is defined in both
+    otaman_core.routing and otaman_adapters.capabilities. isinstance does not
+    cross them, so the guard fires on the CORRECT enum from the wrong repo — and
+    the old message read "must be a DataClassification, not DataClassification"
+    (router-agent, 20261225T192027).
+    """
+
+    def test_a_same_named_foreign_enum_is_named_by_module(self) -> None:
+        from enum import Enum
+
+        Foreign = Enum("DataClassification", {"PHI": "phi"})
+        with pytest.raises(TypeError) as exc:
+            TestRoutingRequest._request(task_classification=Foreign.PHI)
+        msg = str(exc.value)
+        assert "otaman_core.routing.DataClassification" in msg
+        assert "names match but the classes do not" in msg
+        assert msg.count("DataClassification, not DataClassification") == 0
+
+    def test_a_bare_string_still_gets_the_string_explanation(self) -> None:
+        with pytest.raises(TypeError) as exc:
+            TestRoutingRequest._request(task_classification="phi")
+        msg = str(exc.value)
+        assert "a bare string would be compared by equality" in msg
+        assert "builtins.str" in msg
