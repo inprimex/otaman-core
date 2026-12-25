@@ -34,14 +34,28 @@ import pytest
 SRC = Path(__file__).resolve().parent.parent / "src"
 PKG = SRC / "otaman_core"
 
-#: A module is a CLI entry point if it defines main()/_main() or has a __main__ guard.
-_ENTRY = re.compile(r"^def _?main\(|^if __name__ == [\"']__main__[\"']", re.M)
+#: A module is a CLI entry point if it defines main()/_main() -- including the
+#: async form -- or carries a __main__ guard.
+#:
+#: The `async def` and `__main__.py` arms were added after cli-agent pointed out
+#: (20261225T184052) that their own derivation "enumerated ast.Constant only and
+#: silently dropped a starred name ... a derivation that skips an element is just
+#: a shorter hand-written list". Audited core when they said so: neither form
+#: exists here today, so this closes a LATENT gap rather than a live one -- which
+#: is the point, since the gap would open on the day someone adds the form and
+#: the suite would stay green.
+_ENTRY = re.compile(r"^(?:async\s+)?def _?main\(|^if __name__ == [\"']__main__[\"']", re.M)
 
 
 def _entry_point_modules() -> list[str]:
+    """Every module in the package exposing a CLI entry point.
+
+    Underscore-prefixed modules are skipped as private; a test asserts none of
+    them carries an entry point, so the skip cannot hide one.
+    """
     found = []
     for path in sorted(PKG.glob("*.py")):
-        if path.name.startswith("_"):
+        if path.name.startswith("_") and path.name != "__main__.py":
             continue
         if _ENTRY.search(path.read_text(encoding="utf-8")):
             found.append(path.stem)
@@ -108,3 +122,40 @@ def test_help_does_not_fall_through_to_the_work(module: str) -> None:
         f"{module} reported a failure naming --help, so the flag was consumed as a "
         f"VALUE rather than answered: {offenders}"
     )
+
+
+class TestDiscoveryHasNoBlindSpot:
+    """A derivation that skips an element is just a shorter hand-written list.
+
+    cli-agent's warning, from their own #360 where an ast.Constant-only walk
+    dropped a starred name and produced 5 pairs where 10 were owed. These assert
+    the forms this discovery would NOT recognise are absent, so the suite fails
+    the day one appears instead of silently under-covering.
+    """
+
+    def test_no_private_module_hides_an_entry_point(self) -> None:
+        offenders = [
+            p.name
+            for p in PKG.glob("_*.py")
+            if p.name != "__main__.py" and _ENTRY.search(p.read_text(encoding="utf-8"))
+        ]
+        assert offenders == [], (
+            f"a private module exposes a CLI entry point the discovery skips: {offenders}"
+        )
+
+    def test_every_declared_console_script_is_covered(self) -> None:
+        """`[project.scripts]` installs entry points this file never globs for.
+
+        None are declared today. If one is added, it must resolve to a module the
+        discovery already covers, or this fails and the recognizer has to learn it.
+        """
+        pyproject = (PKG.parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+        block = re.search(r"^\[project\.scripts\](.*?)(?=^\[|\Z)", pyproject, re.M | re.S)
+        if block is None:
+            return  # nothing declared; nothing to cover
+        targets = re.findall(r"=\s*\"([A-Za-z0-9_.]+)", block.group(1))
+        discovered = set(_entry_point_modules())
+        uncovered = [t for t in targets if t.split(":")[0].rsplit(".", 1)[-1] not in discovered]
+        assert uncovered == [], (
+            f"console scripts point at modules the --help ratchet does not cover: {uncovered}"
+        )
