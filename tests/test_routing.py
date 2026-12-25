@@ -113,3 +113,29 @@ class TestVocabularySeam:
                 "task_classification typed str reintroduces the free-form "
                 "security-vocabulary defect (llm_router.py:214 vs :231-235)"
             )
+
+
+class TestComplianceClearedIsNotOverclaimed:
+    """The field name reads stronger than the guarantee (router-agent 20261225T161040).
+
+    ``compliance_cleared=True`` means two declarations agreed. An auditor reading
+    the name alone would take it as evidence of a signed BAA/DPA. The docstring
+    must keep saying so — this locks the disclaimer against a well-meaning
+    "tidy-up" that shortens it back into the overclaim.
+    """
+
+    def test_the_docstring_disclaims_the_stronger_reading(self) -> None:
+        doc = RoutingDecision.__dataclass_fields__["compliance_cleared"].__doc__ or ""
+        source = (SRC / "routing.py").read_text(encoding="utf-8")
+        # The attribute docstring is not retained at runtime, so assert on source.
+        block = source.split("compliance_cleared: bool")[1].split("routing_id:")[0]
+        for required in ("BAA", "DPA", "asserts **nothing**", "only the operator can"):
+            assert required in block, f"the disclaimer lost {required!r}"
+        assert doc == "" or "declarations" in doc
+
+    def test_true_does_not_imply_a_covered_endpoint(self) -> None:
+        """Documented semantics, asserted as behaviour: the type carries no instrument."""
+        d = _decision(compliance_cleared=True)
+        assert not hasattr(d, "baa_signed")
+        assert not hasattr(d, "dpa_signed")
+        assert not hasattr(d, "data_residency")
