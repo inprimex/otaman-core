@@ -275,6 +275,46 @@ class TestComplianceClearedIsNotOverclaimed:
         assert not hasattr(d, "data_residency")
 
 
+class TestBudgetWarning:
+    """spec.md:168 / :186-188 — soft enforcement must be able to report itself.
+
+    Ruled core's by spec-agent on router-agent's SCR (20261225T202947): the
+    requirement was live and the type was incomplete. "Soft enforcement that
+    cannot report itself is not soft enforcement, it is silent enforcement."
+    """
+
+    def test_it_defaults_to_false(self) -> None:
+        assert _decision().budget_warning is False
+
+    def test_true_requires_an_estimate(self) -> None:
+        """A warning asserts an OVERAGE, which is unknowable without an estimate."""
+        with pytest.raises(ValueError, match="cannot be asserted without an estimate"):
+            _decision(budget_warning=True)
+
+    def test_true_with_an_estimate_is_the_soft_enforcement_case(self) -> None:
+        d = _decision(budget_warning=True, cost_estimate_usd=0.75)
+        assert d.budget_warning is True and d.cost_estimate_usd == 0.75
+
+    def test_false_with_no_estimate_is_fine(self) -> None:
+        """Cost tracking off: the rule abstains, so no warning and no estimate."""
+        d = _decision(cost_estimate_usd=None)
+        assert d.budget_warning is False and d.cost_estimate_usd is None
+
+    def test_zero_estimate_may_still_carry_a_warning(self) -> None:
+        """0.0 is a real measurement, so it satisfies the invariant that None does not.
+
+        Contrived against a 0.0 budget, but the type must not conflate 'measured
+        zero' with 'not measured' — the distinction router-agent propagated into
+        BackendPricing.
+        """
+        assert _decision(budget_warning=True, cost_estimate_usd=0.0).budget_warning is True
+
+    def test_the_absence_of_a_warning_means_no_overage_not_unchecked(self) -> None:
+        """Documented semantics asserted as behaviour: there is no third state."""
+        assert set(type(_decision()).__dataclass_fields__) >= {"budget_warning"}
+        assert _decision().budget_warning is False
+
+
 class TestForeignVocabularyIsNamed:
     """A same-named class from another repo must be diagnosed, not just refused.
 
