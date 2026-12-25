@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
 from pathlib import Path
@@ -342,6 +343,38 @@ class TestForeignVocabularyIsNamed:
         msg = str(exc.value)
         assert "a bare string would be compared by equality" in msg
         assert "builtins.str" in msg
+
+
+class TestHarnessDocstringNamesOnlyRealHarnesses:
+    """A published type must not advertise a value the platform refuses.
+
+    `RoutingDecision.harness`'s docstring offered "openai-agents-sdk" as an
+    example until 2026-12-26. core's spawn raises on it. That is router-agent's
+    own objection to a free-form schema field (20261225T205057) one layer in:
+    "a schema that admits values the platform refuses".
+
+    The forbidden set is DERIVED from SUPPORTED_HARNESSES, not enumerated, so it
+    cannot go stale when a second harness ships.
+    """
+
+    def test_no_quoted_harness_outside_the_supported_set(self) -> None:
+        from otaman_core.spawn import SUPPORTED_HARNESSES
+
+        source = (SRC / "routing.py").read_text(encoding="utf-8")
+        block = source.split("harness: str")[1].split("backend: str")[0]
+        quoted = set(re.findall(r'``"([a-z0-9][a-z0-9-]*)"``', block))
+        unsupported = sorted(quoted - set(SUPPORTED_HARNESSES))
+        assert unsupported == [], (
+            f"RoutingDecision.harness's docstring names {unsupported}, which "
+            f"otaman_core.spawn refuses. Legal values are {list(SUPPORTED_HARNESSES)}."
+        )
+
+    def test_it_points_at_the_constant_rather_than_listing_values(self) -> None:
+        source = (SRC / "routing.py").read_text(encoding="utf-8")
+        assert "SUPPORTED_HARNESSES" in source, (
+            "the docstring must direct readers to the authoritative set, or the "
+            "next author restates it and the copies drift"
+        )
 
 
 class TestRoutingContextStaysOut:

@@ -123,8 +123,23 @@ class RoutingDecision:
     """
 
     harness: str
-    """Harness identifier, matching the adapter's ``runtime_id`` (e.g.
-    ``"claude-code"``, ``"openai-agents-sdk"``)."""
+    """Harness identifier, matching the adapter's ``runtime_id``.
+
+    The legal values are :data:`otaman_core.spawn.SUPPORTED_HARNESSES` — today
+    exactly ``("claude-code",)``, enforced with a raise in
+    :class:`~otaman_core.spawn.SpawnRequest`.  Enumerate from there rather than
+    restating the list; otaman-router's config schema does
+    (``routing-yaml-schema.json``'s ``harness`` enum, asserted equal to the
+    constant by its own seam test).
+
+    This docstring previously offered a SECOND, unsupported harness as an
+    example — one core refuses to spawn.  A published type advertising a value
+    the platform rejects is the same defect router-agent raised against a
+    free-form schema field (20261225T205057), one layer in and written by me.
+    The offending value is named in the commit and in the test that now forbids
+    it, deliberately not here: a docstring that quotes an illegal value is how
+    the next reader learns it as a legal one.
+    """
 
     backend: str
     """Backend identifier (e.g. ``"anthropic"``, ``"azure-openai"``,
