@@ -48,6 +48,16 @@ _COMPLETED_RE = re.compile(r"^\*\*Completed\*\*:\s*(.+)$", re.MULTILINE)
 _RANGE_RE = re.compile(r"^(\d+)\.(\d+)\s*-\s*(\d+)\.(\d+)$")
 _TIMESTAMP_RE = re.compile(r"^timestamp:\s*(\S+)", re.MULTILINE)
 _TYPE_RE = re.compile(r"^type:\s*task-complete\s*$", re.MULTILINE)
+
+#: The frontmatter block, so a type: match is scoped to it. The regex above is a
+#: whole-file MULTILINE search on its own, which returns the RIGHT ANSWER BY
+#: ACCIDENT for every well-formed message — the frontmatter ``type:`` comes first
+#: and first-match-wins. A body line reading ``type: task-complete`` at line start
+#: would therefore be read as a filing. Measured 2026-12-25 across 8433 live bus
+#: messages: zero disagree, so this is a latent hole rather than a live defect —
+#: closed while it is cheap. Shape reported by cli-agent (20261225T125036), whose
+#: own first version of the same predicate was vacuous for exactly this reason.
+_FRONTMATTER_RE = re.compile(r"\A---\n(.*?)\n---", re.S)
 _CHANGE_RE = re.compile(r"^change:\s*(.+?)\s*$", re.MULTILINE)
 
 #: The ``otaman complete --all`` sentinel, which names no individual ids. Consumers
@@ -68,6 +78,20 @@ def task_id_of(task_text: str) -> str | None:
     """
     match = _TASK_ID_RE.match(task_text.strip())
     return match.group(1) if match else None
+
+
+def _declares_task_complete(text: str) -> bool:
+    """Whether *text*'s FRONTMATTER declares ``type: task-complete``.
+
+    Scoped to the frontmatter block on purpose: a message BODY that quotes
+    ``type: task-complete`` at line start is a message about filings, not a filing.
+    No frontmatter at all is not a filing either — an unparseable envelope is not
+    evidence of a type.
+    """
+    block = _FRONTMATTER_RE.match(text)
+    if block is None:
+        return False
+    return bool(_TYPE_RE.search(block.group(1)))
 
 
 def _parse_completed_spec(spec: str) -> set[str]:
@@ -151,7 +175,7 @@ def filed_complete_by_change(
                 text = path.read_text(encoding="utf-8")
             except OSError:
                 continue
-            if not _TYPE_RE.search(text):
+            if not _declares_task_complete(text):
                 continue
             change_match = _CHANGE_RE.search(text)
             if not change_match:
