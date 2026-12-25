@@ -258,11 +258,30 @@ class RoutingRequest:
             if not value or not value.strip():
                 raise ValueError(f"RoutingRequest.{name} is required")
         if not isinstance(self.task_classification, DataClassification):
+            actual = type(self.task_classification)
+            actual_name = f"{actual.__module__}.{actual.__qualname__}"
+            if actual.__qualname__ == DataClassification.__qualname__:
+                # Same name, different class. Reported by router-agent
+                # (20261225T192027) while building rule 1 inside the migration
+                # window, where the old message rendered as "must be a
+                # DataClassification, not DataClassification" and diagnosed
+                # nothing. The guard is right to refuse a foreign class; it also
+                # has to say WHICH one.
+                detail = (
+                    " — the names match but the classes do not. "
+                    "routing-compliance-intersection D2b holds the vocabulary "
+                    "defined in BOTH repos until otaman-adapters re-exports, and "
+                    "isinstance does not cross them (value, hash and membership "
+                    "all do). Import it from otaman_core.routing."
+                )
+            else:
+                detail = (
+                    " — a bare string would be compared by equality against a "
+                    "vocabulary it is not checked against"
+                )
             raise TypeError(
-                "RoutingRequest.task_classification must be a DataClassification, "
-                f"not {type(self.task_classification).__name__} — a bare string "
-                "would be compared by equality against a vocabulary it is not "
-                "checked against"
+                "RoutingRequest.task_classification must be "
+                f"otaman_core.routing.DataClassification, not {actual_name}{detail}"
             )
         if self.cost_budget_remaining_usd is not None and self.cost_budget_remaining_usd < 0:
             raise ValueError("RoutingRequest.cost_budget_remaining_usd must be non-negative")
