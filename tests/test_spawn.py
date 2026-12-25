@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from otaman_core.spawn import (
+    SUPPORTED_HARNESSES,
     AttachInfo,
     BackendConfig,
     BackendError,
@@ -241,3 +242,52 @@ class TestBackendConfigNamesItsCollision:
             "concern, the docstring's disclaimer is now wrong; if it is a terminal "
             "concern, widen this assertion deliberately."
         )
+
+
+class TestSupportedHarnessesIsDeclaredNotLiteral:
+    """The legal harness set must be enumerable by consumers, not inlined here.
+
+    router-agent (20261225T205057): a REQUIRED per-backend `harness` field in
+    routing.yaml would let their schema accept `harness: gemini` while this
+    module raises on it — "a schema that admits values the platform refuses",
+    the defect class core cited when it declined to type task_classification as
+    `str`. A vocabulary that exists only as a string literal cannot be
+    enumerated by anyone, which is why it is now a constant.
+    """
+
+    def test_the_vocabulary_is_exported(self) -> None:
+        from otaman_core import spawn
+
+        assert "SUPPORTED_HARNESSES" in spawn.__all__
+        assert spawn.SUPPORTED_HARNESSES == ("claude-code",)
+
+    def test_the_default_harness_is_in_the_supported_set(self) -> None:
+        """A default outside the set would make the zero-arg construction raise."""
+        default = SpawnRequest.__dataclass_fields__["harness"].default
+        assert default in SUPPORTED_HARNESSES
+
+    def test_an_unsupported_harness_is_refused_and_names_the_set(self) -> None:
+        with pytest.raises(NotImplementedError) as exc:
+            SpawnRequest(agent="a", repo="r", project_root=Path("/tmp"), harness="gemini")
+        msg = str(exc.value)
+        assert "gemini" in msg
+        assert "claude-code" in msg, "the error must name what IS supported"
+        assert "SUPPORTED_HARNESSES" in msg, "and where to enumerate it from"
+
+    def test_the_comparison_is_membership_so_a_second_harness_needs_no_code_change(
+        self,
+    ) -> None:
+        """Guard the shape: `!= "claude-code"` would pass every test above.
+
+        Monkeypatching the tuple must change what is accepted. If the check were
+        still an equality against a literal, it would not.
+        """
+        import otaman_core.spawn as spawn_mod
+
+        original = spawn_mod.SUPPORTED_HARNESSES
+        try:
+            spawn_mod.SUPPORTED_HARNESSES = ("claude-code", "gemini")
+            req = SpawnRequest(agent="a", repo="r", project_root=Path("/tmp"), harness="gemini")
+            assert req.harness == "gemini"
+        finally:
+            spawn_mod.SUPPORTED_HARNESSES = original
