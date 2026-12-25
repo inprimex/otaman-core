@@ -306,3 +306,58 @@ def test_honor_all_false_ignores_the_all_sentinel(git_repo):
     assert is_effectively_complete("2.3", filed, tasks, honor_all=False) is False
     # a direct filing still counts under honor_all=False
     assert is_effectively_complete("2.3", {"2.3": None}, tasks, honor_all=False) is True
+
+
+class TestTheTypeMatchIsScopedToFrontmatter:
+    """The discriminating case cli-agent handed over (20261225T125036).
+
+    A whole-file MULTILINE search returns the RIGHT ANSWER BY ACCIDENT for every
+    well-formed message, because the frontmatter `type:` comes first and
+    first-match-wins. Their own first version of this predicate passed every test
+    they had written for exactly that reason. The case that discriminates is a body
+    mention with no frontmatter declaration — measured as latent, not live: zero of
+    8433 live bus messages disagree today.
+    """
+
+    @staticmethod
+    def _write(root: Path, name: str, body: str) -> None:
+        active = root / ".agents" / "bus" / "active"
+        active.mkdir(parents=True, exist_ok=True)
+        (active / name).write_text(body, encoding="utf-8")
+
+    def test_a_body_mention_is_NOT_a_filing(self, tmp_path):
+        """The case a whole-file search fails. Without it the claim is untested."""
+        self._write(
+            tmp_path,
+            "20261225T000001-core-agent-to-spec-agent-about-filings.md",
+            "---\nfrom: core-agent\nto: spec-agent\ntype: info\n"
+            "change: demo-change\ntimestamp: 2026-12-25T00:00:01Z\n---\n\n"
+            "## Subject: how filings are matched\n\n"
+            "A filing is recognised by its frontmatter, which reads\n"
+            "type: task-complete\n"
+            "and never by its filename.\n\n**Completed**: tasks 9.9\n",
+        )
+        assert filed_complete_by_change(tmp_path, _CONFIG) == {}, (
+            "a message ABOUT filings was read as one"
+        )
+
+    def test_a_real_filing_is_still_matched(self, tmp_path):
+        """The control: scoping must not stop the predicate working."""
+        self._write(
+            tmp_path,
+            "20261225T000002-core-agent-to-spec-agent-demo-change-task-complete.md",
+            "---\nfrom: core-agent\nto: spec-agent\ntype: task-complete\n"
+            "change: demo-change\ntimestamp: 2026-12-25T00:00:02Z\n---\n\n"
+            "## Subject: filed\n\n**Completed**: tasks 1.1, 1.2\n",
+        )
+        by_change = filed_complete_by_change(tmp_path, _CONFIG)
+        assert set(by_change.get("demo-change", {})) == {"1.1", "1.2"}
+
+    def test_no_frontmatter_at_all_is_not_a_filing(self, tmp_path):
+        """An unparseable envelope is not evidence of a type."""
+        self._write(
+            tmp_path,
+            "20261225T000003-core-agent-to-spec-agent-broken.md",
+            "type: task-complete\nchange: demo-change\n\n**Completed**: tasks 2.1\n",
+        )
+        assert filed_complete_by_change(tmp_path, _CONFIG) == {}
