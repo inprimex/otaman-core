@@ -302,3 +302,64 @@ class TestForeignVocabularyIsNamed:
         msg = str(exc.value)
         assert "a bare string would be compared by equality" in msg
         assert "builtins.str" in msg
+
+
+class TestRoutingContextStaysOut:
+    """core does NOT publish RoutingContext — it would be a package cycle.
+
+    Every field of RoutingContext is owned elsewhere and one is owned by the
+    CONSUMING repo: ``config`` is ``RoutingConfig``, shipped in otaman-router
+    (``c0a8422``). So core publishing it means core imports from otaman-router
+    while otaman-router imports RoutingRequest/RoutingDecision from core. Core
+    also never constructs one — ``RouterEngine`` assembles a context per request
+    from its own config and its registered adapters (router-agent, 20261225T161040).
+
+    **This guards a hold against a task text that says the opposite.**
+    ``otaman-router-v1-impl`` 3.2 still literally reads "PUBLISH the shared
+    routing types in otaman-core -- RoutingRequest, RoutingDecision and
+    RoutingContext", so an agent working from the task rather than this module's
+    docstring would add it. Raised with spec-agent 20261225T162448, unresolved.
+
+    **Delete this class when it is ruled.** If RoutingContext is ruled core's,
+    these assertions are wrong and should go with the ruling, not be worked
+    around. If it is ruled router's, 3.2 gets amended and this becomes
+    unnecessary -- keep it or drop it as taste dictates, but do not leave it
+    asserting a hold that has ended.
+    """
+
+    def test_core_does_not_define_routing_context(self) -> None:
+        offenders = [
+            path.relative_to(SRC).as_posix()
+            for path in SRC.rglob("*.py")
+            if "class RoutingContext" in path.read_text(encoding="utf-8")
+        ]
+        assert offenders == [], (
+            "core must not publish RoutingContext while the cycle question is open "
+            f"(spec-agent, 20261225T162448): {offenders}"
+        )
+
+    def test_core_imports_nothing_from_otaman_router(self) -> None:
+        """The cycle itself, independent of the type's name.
+
+        Prose may mention otaman-router -- the docstring explains the hold -- so
+        only an IMPORT counts, the same distinction TestVocabularySeam draws for
+        otaman_adapters.
+        """
+        offenders = []
+        for path in SRC.rglob("*.py"):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.startswith(("import ", "from ")) and "otaman_router" in line:
+                    offenders.append(f"{path.relative_to(SRC).as_posix()}: {line.strip()}")
+        assert offenders == [], (
+            f"the kernel must not import from otaman-router; that is the cycle: {offenders}"
+        )
+
+    def test_the_docstring_still_records_why_it_is_absent(self) -> None:
+        """An absent type explains nothing on its own; the reason must survive."""
+        source = (SRC / "routing.py").read_text(encoding="utf-8")
+        assert "RoutingContext" in source, (
+            "routing.py no longer mentions RoutingContext at all -- either it was "
+            "published (the tests above would have caught that) or the explanation "
+            "for its absence was deleted, leaving a silent gap"
+        )
+        assert "cycle" in source.lower()
