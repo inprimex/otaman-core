@@ -52,6 +52,22 @@ class BackendConfig:
     For TmuxBackend the only meaningful field today is ``session_prefix``
     (used to namespace tmux session names per-user when multiple users
     share one runner host). Future backends may use additional fields.
+
+    .. warning::
+
+       **This is a TERMINAL backend, not a model provider.** A second, unrelated
+       ``BackendConfig`` exists in ``otaman_router.config`` (shipped 2026-12-25,
+       ``c0a8422``) describing an LLM provider — ``anthropic``, ``azure-openai``,
+       ``vllm`` — which is what :class:`otaman_core.routing.RoutingDecision`
+       means by ``backend``. The two share a name and nothing else.
+
+       The collision has already caused one reasoning error: bridge-agent read
+       ``SpawnRequest``'s ``harness`` and ``backend`` fields sitting side by side
+       as an existing "(harness, model-provider) pair" and argued on that basis
+       that otaman-router-v1-impl 2.8's proposed per-backend harness field would
+       duplicate a structure core already had (20261225T202224). Core has no such
+       pair — ``SpawnRequest`` carries a harness and a TMUX SESSION HINT. Their
+       facts were right and the inference followed from the name.
     """
 
     session_prefix: str = "otaman"
