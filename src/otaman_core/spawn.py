@@ -25,6 +25,21 @@ from enum import Enum
 from pathlib import Path
 from typing import Protocol
 
+#: The harness identifiers core can actually spawn (ADR-003).
+#:
+#: Declared here because it was a bare string literal compared inline, and a
+#: vocabulary that exists only as a literal cannot be enumerated by anyone else.
+#: router-agent hit exactly that (20261225T205057): a REQUIRED per-backend
+#: ``harness`` field in ``routing.yaml`` would let the schema accept
+#: ``harness: gemini`` while this module raises ``NotImplementedError`` on it —
+#: "a schema that admits values the platform refuses", which is the defect class
+#: core cited when it declined to type ``task_classification`` as ``str``.
+#:
+#: Consumers SHALL enumerate from this rather than restate it. v0 ships one
+#: harness; the tuple is the shape so that a second does not require every
+#: consumer to learn a new one.
+SUPPORTED_HARNESSES: tuple[str, ...] = ("claude-code",)
+
 
 class SpawnMode(str, Enum):  # noqa: UP042 — str-mixin kept for stable cross-repo value serialization
     """How the spawned session is wrapped for the user.
@@ -107,10 +122,13 @@ class SpawnRequest:
             raise NotImplementedError(
                 f"SpawnMode.{self.mode.name} is not implemented — see ADR-009 backlog"
             )
-        if self.harness != "claude-code":
+        if self.harness not in SUPPORTED_HARNESSES:
             raise NotImplementedError(
-                f"harness {self.harness!r} is not implemented in v0 — "
-                "only 'claude-code' ships per ADR-003"
+                f"harness {self.harness!r} is not implemented — core can spawn "
+                f"{list(SUPPORTED_HARNESSES)} (ADR-003). A caller that validated this "
+                "value against a wider set (an operator config, a JSON Schema) is "
+                "admitting values the platform refuses; enumerate from "
+                "otaman_core.spawn.SUPPORTED_HARNESSES instead."
             )
 
 
@@ -199,6 +217,7 @@ class BackendError(RuntimeError):
 
 
 __all__ = [
+    "SUPPORTED_HARNESSES",
     "SpawnMode",
     "BackendConfig",
     "SpawnRequest",
