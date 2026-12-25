@@ -70,57 +70,76 @@ def test_discovery_finds_the_known_entry_points() -> None:
         assert expected in mods, f"{expected} has a main() but was not discovered: {mods}"
 
 
-@pytest.mark.parametrize("module", _entry_point_modules())
-def test_help_answers_with_usage_and_exit_zero(module: str) -> None:
+#: argv ORDERS to probe, not just the two-token shape anyone would type first.
+#:
+#: cli-agent's #363 (20261225T191946): their guard asserted nothing is written
+#: during `<action> --help`, they restored the real defect, and it STAYED GREEN —
+#: because the incident form was `knowledge sweep --apply --help`, with the
+#: destructive flag BETWEEN the action and the help. "If you are writing a guard
+#: for an argument-order defect, enumerate the ORDERS. Mine tested the shape I
+#: happened to type."
+#:
+#: Core has no destructive verb, so the stake here is lower: the failure mode is
+#: a confusing error instead of a mutation. The ORDER blind spot is identical
+#: though — `any(a in ("-h","--help") ...)` and `sys.argv[1] == "--help"` are
+#: indistinguishable to a single-shape probe, and only the first is correct.
+HELP_ARGV_ORDERS: tuple[tuple[str, ...], ...] = (
+    ("--help",),
+    ("-h",),
+    ("some-positional", "--help"),  # help AFTER a positional
+    ("--all", "--help"),  # help AFTER a flag
+    ("--help", "some-positional"),  # help BEFORE a positional
+)
+
+
+def _run_help(module: str, argv: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, "PYTHONPATH": str(SRC)}
-    proc = subprocess.run(
-        [sys.executable, "-m", f"otaman_core.{module}", "--help"],
+    return subprocess.run(
+        [sys.executable, "-m", f"otaman_core.{module}", *argv],
         capture_output=True,
         text=True,
         timeout=60,
         env=env,
         cwd=SRC,
+        # Closed stdin on purpose: if a --help short-circuit regressed in a module
+        # that reads stdin (validate_message --stdin), an inherited stdin would
+        # make this HANG rather than fail, and a hanging test gets a longer
+        # timeout rather than a fix.
+        stdin=subprocess.DEVNULL,
     )
+
+
+@pytest.mark.parametrize("argv", HELP_ARGV_ORDERS, ids=lambda a: " ".join(a))
+@pytest.mark.parametrize("module", _entry_point_modules())
+def test_help_answers_with_usage_and_exit_zero(module: str, argv: tuple[str, ...]) -> None:
+    proc = _run_help(module, argv)
     combined = proc.stdout + proc.stderr
     assert proc.returncode == 0, (
-        f"`python -m otaman_core.{module} --help` exited {proc.returncode}, not 0. "
-        f"An explicit --help is a SUCCESSFUL request; a non-zero exit means it was "
-        f"rejected or fell through to the work. Output: {combined[:200]!r}"
+        f"`python -m otaman_core.{module} {' '.join(argv)}` exited {proc.returncode}, "
+        f"not 0. An explicit --help is a SUCCESSFUL request in EVERY argv position; "
+        f"a non-zero exit means it was rejected or fell through to the work. "
+        f"Output: {combined[:200]!r}"
     )
     assert "usage:" in proc.stdout.lower(), (
-        f"`--help` printed no usage on stdout. Output: {combined[:200]!r}"
+        f"`{' '.join(argv)}` printed no usage on stdout. Output: {combined[:200]!r}"
     )
 
 
+@pytest.mark.parametrize("argv", HELP_ARGV_ORDERS, ids=lambda a: " ".join(a))
 @pytest.mark.parametrize("module", _entry_point_modules())
-def test_help_does_not_fall_through_to_the_work(module: str) -> None:
-    """The fall-through symptom: --help read as a positional argument.
-
-    `ERROR: Not found: <cwd>/--help` is the shape this caught in validate_message
-    and validate_platform — the flag taken as a path and the work attempted.
-    """
-    env = {**os.environ, "PYTHONPATH": str(SRC)}
-    proc = subprocess.run(
-        [sys.executable, "-m", f"otaman_core.{module}", "--help"],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        env=env,
-        cwd=SRC,
-    )
+def test_help_does_not_fall_through_to_the_work(module: str, argv: tuple[str, ...]) -> None:
+    """The fall-through symptom: a token read as a positional and acted on."""
+    proc = _run_help(module, argv)
     combined = proc.stdout + proc.stderr
-    # Usage text legitimately documents the flag (argparse prints "-h, --help"),
-    # so the presence of the string proves nothing. The SYMPTOM is --help named
-    # inside a failure about a missing path, which is the flag consumed as a value.
     offenders = [
         line
         for line in combined.splitlines()
-        if "--help" in line
+        if ("--help" in line or "some-positional" in line)
         and re.search(r"error|not found|no such file|cannot|invalid", line, re.I)
     ]
     assert offenders == [], (
-        f"{module} reported a failure naming --help, so the flag was consumed as a "
-        f"VALUE rather than answered: {offenders}"
+        f"{module} reported a failure naming a token from `{' '.join(argv)}`, so it "
+        f"was consumed as a VALUE rather than answered: {offenders}"
     )
 
 
