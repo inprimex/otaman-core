@@ -257,6 +257,60 @@ _BROADCAST_TYPES = frozenset(
         "announce",
     }
 )
+#: Longest subject a sender may write. Calibrated by cli-agent against the live
+#: bus for cli #349 and re-measured here before adopting: of 11,018 messages
+#: carrying a ``## Subject:`` line, the longest real subject is 291 characters
+#: and p99 is 190, so 400 refuses nothing that was ever written on purpose.
+#: A subject past it is almost always a command's output substituted into the
+#: argument by the shell.
+SUBJECT_MAX_LEN = 400
+
+#: A CLI usage banner inside a subject means a command RAN inside the argument
+#: and printed its help into it.
+_SUBJECT_USAGE_BANNER = re.compile(r"\busage:\s*otaman\b", re.IGNORECASE)
+
+
+def subject_refusal(subject: str) -> str | None:
+    """Why this subject must not be sent, or ``None``.
+
+    The single home for the rule. A backticked command inside a double-quoted
+    ``--subject`` is executed by bash and its stdout spliced into the argument,
+    which then becomes the message stem — five occurrences in three days, one of
+    them inside a message *about* the mistake (spec-agent 20261225T142906).
+
+    Implemented first in otaman-cli (#349, bash ``otaman send``) and then again
+    in otaman-plugin (#155, the MCP transport), which deferred to cli's
+    thresholds rather than re-deriving them and pinned the agreement by test.
+    Two implementations of one rule is the two-consumer case, so it lives here
+    and both consume it; cli-agent and core-agent agreed core is the right home
+    (20261225T153911).
+
+    Callers holding the RAW subject string should prefer this — it can see a
+    newline, which the rendered message cannot distinguish from the body
+    starting. :func:`validate_message_content` applies the rendered-form
+    equivalent so the rule still binds on a message that reaches disk another
+    way.
+    """
+    if "\n" in subject or "\r" in subject:
+        return (
+            "the subject contains a newline, which a subject never does and command "
+            "output always does. A backticked command inside a double-quoted "
+            "--subject is RUN by bash and its stdout spliced in."
+        )
+    if len(subject) > SUBJECT_MAX_LEN:
+        return (
+            f"the subject is {len(subject)} characters; the longest real one on this "
+            f"bus is 291 and the limit is {SUBJECT_MAX_LEN}. That length is usually "
+            "a command's output substituted into the argument."
+        )
+    if _SUBJECT_USAGE_BANNER.search(subject):
+        return (
+            "the subject contains a CLI usage banner, which means a command ran "
+            "inside the argument and printed its help into it."
+        )
+    return None
+
+
 _REPLY_TO_PATTERN = re.compile(r"^[a-z][a-z0-9-]+-agent$|^human$")
 
 # spec-gate-hardening 1.5: `x-gate-waived: <violation-slug>` — an optional field
@@ -522,9 +576,30 @@ def validate_message_content(
 
     # Subject line check
     body = content.split("---", 2)[-1] if content.count("---") >= 2 else ""
-    has_subject = any(line.strip().startswith("## Subject:") for line in body.splitlines())
-    if not has_subject:
+    body_lines = body.splitlines()
+    subject_idx = next(
+        (i for i, line in enumerate(body_lines) if line.strip().startswith("## Subject:")),
+        None,
+    )
+    if subject_idx is None:
         errors.append("Missing '## Subject:' line in message body")
+    else:
+        subject = body_lines[subject_idx].strip()[len("## Subject:") :].strip()
+        if refusal := subject_refusal(subject):
+            errors.append(f"Refusing the subject — {refusal}")
+        # The rendered-form equivalent of the newline check. A subject carrying a
+        # newline writes its tail as the next line, so a NON-BLANK line directly
+        # after the heading is the symptom. Measured across the live bus before
+        # adopting: 11,009 of 11,018 messages put a blank line there, and all 9
+        # that do not are the defect itself — six with command output spliced in
+        # (`Usage:`, captured box-drawing) and three with a multi-line subject.
+        # Zero false positives, so this is an error rather than a warning.
+        elif subject_idx + 1 < len(body_lines) and body_lines[subject_idx + 1].strip():
+            errors.append(
+                "Refusing the subject — the line directly after '## Subject:' is not "
+                "blank, which means the subject ran onto a second line. A subject is "
+                "always one line; command output never is."
+            )
 
     return errors, warnings
 
