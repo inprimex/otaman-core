@@ -623,8 +623,32 @@ from otaman_core._resolve import (  # noqa: E402 — shared resolver re-export
     find_maestro_root as find_project_root,
 )
 
+_USAGE = """usage: python3 -m otaman_core.validate_message <target> [--all]
+       python3 -m otaman_core.validate_message --stdin
+
+Validate bus message(s) against the shared schema.
+
+  <target>   a message file, a bus directory, or a project root
+  --all      validate every message found under <target>
+  --stdin    validate content read from stdin, with no file on disk --
+             the form a PreToolUse hook shells out to before allowing a
+             Write/Edit into .agents/bus/** (F012)
+  -h/--help  print this and exit without validating anything
+"""
+
 
 def main() -> int:
+    # --help must ANSWER, not fall through to the work. Without this, argv[1] is
+    # taken as a path and `--help` reports "Not found: <cwd>/--help" (exit 2) --
+    # the cautious keystroke behaving like a mistyped one. The fleet form of this
+    # is worse than confusing output: cli measured --help executing the command in
+    # 7 of 72 verbs (cli #357/#358), and on installed v0.5.24
+    # `otaman human remove --help` reaches the sudo mechanism and reports
+    # "[+] removed --help" (cli broadcast 20261225T180802, fixed cli #360).
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print(_USAGE, end="")
+        return 0
+
     if len(sys.argv) >= 2 and sys.argv[1] == "--stdin":
         # Validate content read from stdin, without a file on disk. Intended
         # for a PreToolUse hook to shell out to before allowing a Write/Edit
@@ -645,7 +669,7 @@ def main() -> int:
 
     if len(sys.argv) < 2:
         print(
-            "Usage: validate-message.py <message-file|bus-dir|project-root> [--all]",
+            _USAGE.rstrip(),
             file=sys.stderr,
         )
         return 2

@@ -240,7 +240,23 @@ def validate_connections(config: dict[str, Any]) -> list[str]:
     return errors
 
 
+_USAGE = """usage: python3 -m otaman_core.validate_platform [platform.yaml]
+
+Validate a platform.yaml against the canonical schema.
+Defaults to ./platform.yaml when no path is given.
+
+  -h/--help  print this and exit without validating anything
+"""
+
+
 def main() -> int:
+    # --help must ANSWER, not be read as the config path (see the matching note in
+    # validate_message.main). Without this, `--help` reports
+    # "Config file not found: --help" and exits 2.
+    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+        print(_USAGE, end="")
+        return 0
+
     # Determine config path
     if len(sys.argv) > 1:
         config_path = Path(sys.argv[1])

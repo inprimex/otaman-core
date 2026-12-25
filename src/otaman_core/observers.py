@@ -193,12 +193,22 @@ def _main(argv: Sequence[str]) -> int:
     if len(argv) == 1 and argv[0] == "--triggers-declarable":
         print("\n".join(TRIGGER_KINDS))
         return 0
-    print(
+    usage = (
         "usage: python3 -m otaman_core.observers --triggers | --triggers-declarable\n"
         "  --triggers             kinds a consumer can emit (what absent 'triggers' means)\n"
-        "  --triggers-declarable  kinds that validate, incl. any pending removal",
-        file=__import__("sys").stderr,
+        "  --triggers-declarable  kinds that validate, incl. any pending removal\n"
+        "  -h/--help              print this and exit 0"
     )
+    sys = __import__("sys")
+    # An explicit --help is a SUCCESSFUL request, so it answers on stdout with 0.
+    # Printing usage to stderr with 2 is the right answer to a mistyped flag and
+    # the wrong one to "what are my options" -- a caller that checks the exit code
+    # cannot tell the two apart. See the note in validate_message.main for the
+    # fleet-wide form of this class.
+    if any(a in ("-h", "--help") for a in argv):
+        print(usage)
+        return 0
+    print(usage, file=sys.stderr)
     return 2
 
 
