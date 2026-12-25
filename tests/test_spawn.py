@@ -211,3 +211,33 @@ class TestBackendError:
     def test_raisable(self):
         with pytest.raises(BackendError, match="tmux not found"):
             raise BackendError("tmux not found on PATH")
+
+
+class TestBackendConfigNamesItsCollision:
+    """Two unrelated `BackendConfig` classes exist in this fleet.
+
+    Core's (here) is a TerminalBackend hint; otaman_router.config's describes an
+    LLM provider. They share a name and nothing else, and the collision has
+    already produced one reasoning error: bridge-agent read SpawnRequest's
+    `harness` + `backend` as an existing "(harness, model-provider) pair"
+    (20261225T202224). Their facts were right; the inference followed from the
+    name. The disclaimer is the fix, so it is held in place.
+    """
+
+    def test_the_docstring_disambiguates_it_from_the_router_type(self) -> None:
+        doc = BackendConfig.__doc__ or ""
+        assert "TERMINAL backend, not a model provider" in doc
+        assert "otaman_router.config" in doc
+
+    def test_the_fields_are_terminal_concerns_not_provider_concerns(self) -> None:
+        """Behavioural check behind the prose: no provider field ever appears here.
+
+        If one is added, the disclaimer stops being true and this fails rather
+        than letting the two types quietly converge.
+        """
+        fields = set(BackendConfig.__dataclass_fields__)
+        assert fields == {"session_prefix", "extra"}, (
+            f"spawn.BackendConfig gained a field: {fields}. If it is a provider "
+            "concern, the docstring's disclaimer is now wrong; if it is a terminal "
+            "concern, widen this assertion deliberately."
+        )
