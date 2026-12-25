@@ -74,11 +74,24 @@ class RoutingDecision:
     session audit log for traceability."""
 
     compliance_cleared: bool
-    """Whether the selected backend is declared cleared for the request's
-    classification.  ``False`` is not returned in normal operation — the router
-    raises instead of returning an uncleared route — but the field is explicit
-    so consumers can assert it and so the audit log records it unambiguously
-    rather than by inference from the absence of an error."""
+    """Both *declarations* named the request's classification — and nothing more.
+
+    Specifically: the operator's ``routing.yaml`` list for the selected backend
+    included the classification, AND the serving adapter's ``compliance`` field
+    did too.  It asserts **nothing** about whether the endpoint is actually
+    covered by a BAA, a DPA, a data-residency guarantee, or any other
+    instrument.  The router cannot know that; only the operator can.
+
+    The field name reads stronger than it is, which is the hazard: an auditor
+    who sees ``compliance_cleared=True`` on a PHI route will otherwise take it
+    as evidence of a signed BAA.  It is evidence of two declarations agreeing
+    (router-agent, 20261225T161040; the amended spec carries a scenario for
+    exactly this — "a permit does not assert that the endpoint is covered").
+
+    ``False`` is not returned in normal operation — the router raises rather
+    than return an uncleared route — but the field is explicit so consumers can
+    assert it and the audit log records it unambiguously, rather than by
+    inference from the absence of an error."""
 
     routing_id: str
     """Unique id for this decision, format ``"route-<uuid4-short>"``.
