@@ -5,24 +5,21 @@
 bridge client and the cli operator surface — so the definition lives here and
 every consumer asserts against it, never a local copy).
 
-**Deliberately NOT in this module yet:**
+**Deliberately NOT in this module:**
 
-``RoutingRequest``, whose required ``task_classification`` field is typed by
-``DataClassification``.  ``routing-compliance-intersection`` design D2 ruled
-that the vocabulary's home is ``otaman-adapters``, not here, and
-``otaman_adapters.capabilities`` states it owns that name and must not be
-re-homed "without a contract change".  Typing the field would therefore make
-the kernel import from a layer above it (core has no first-party dependency at
-all), and re-declaring the enum here would make core a third definition of the
-vocabulary that adjudicates PHI routing.  Escalated 20261225T161146; held until
-ruled.  Do not add it by typing the field ``str`` — a security vocabulary
-compared by ``==`` with no declared values is the defect recorded against
-``llm_router.py`` (:214 refuses a misspelled *key* for this exact reason while
-:231-235 admits any *value*).
+``RoutingContext``.  Every one of its fields is owned elsewhere and one is owned
+by the consuming repo — ``RoutingContext.config`` is ``RoutingConfig``, shipped
+in otaman-router (``c0a8422``).  Publishing it here would mean core imports
+``RoutingConfig`` from otaman-router while otaman-router imports
+``RoutingRequest``/``RoutingDecision`` from core: a package-level cycle.  Core
+also never constructs one — ``RouterEngine`` assembles a context per request from
+its own config and its registered adapters.  Task 3.2 still names it; the cycle
+was raised with spec-agent (20261225T162448) and it stays out until ruled.
 
-``RoutingContext``, which has no declared field set anywhere: no research
-document, no spec fields, and only the signature at ``spec.md:73`` to show it
-exists.  Awaiting router-agent.
+``RoutingNoEligibleBackend``.  Agreed router-side: the rules raise it and the
+HTTP layer turns it into the 409, which the bridge reads from the response body
+rather than catching across a process boundary.  It would become core's only if
+the in-process mode ever makes the bridge catch it directly.
 
 Field definitions here follow ``otaman-router-v1-design`` research document
 ``routing-decision-type.md`` (task 1.3), which carries no reference to the
@@ -32,6 +29,74 @@ compliance vocabulary and so is publishable independently of the above.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
+from enum import Enum
+
+
+# UP042 (prefer enum.StrEnum) is deliberately suppressed: StrEnum changes what
+# ``str()``/f-strings yield — ``"phi"`` instead of ``"DataClassification.PHI"`` —
+# and this enum must be a BYTE-IDENTICAL drop-in for the otaman-adapters
+# definition it replaces, whose consumers' logs and audit records already
+# render it the old way.  Switching is a deliberate behaviour change for
+# adapters-agent to make, not a lint fix.
+class DataClassification(str, Enum):  # noqa: UP042
+    """Sensitivity tiers for the data a task may touch — the compliance vocabulary.
+
+    Moved here from ``otaman_adapters.capabilities`` by the 2026-12-25 correction
+    to ``routing-compliance-intersection`` design D2, which separated two things
+    the original ruling had merged: the *declaration* of what clearances a given
+    adapter grants (``AdapterCapabilities.compliance``, which stays in
+    otaman-adapters and stays authoritative) from the *vocabulary* those
+    clearances are drawn from, which is this enum.  It lived in adapters for want
+    of a kernel home, not by design.
+
+    Values are the wire format and are byte-identical to the adapters definition
+    they replace — the migration is a drop-in import change, not a data change.
+
+    **Not an ordered risk scale.**  The tiers express increasing compliance
+    burden, but ``PII`` and ``PHI`` are distinct frameworks of roughly equal
+    weight, not successive rungs.  Rules take a MEMBERSHIP check against a
+    backend's declared list — never a ``>=`` against a threshold.  See
+    :meth:`is_restricted` and the note on comparison below.
+
+    .. warning::
+
+       Because this is a ``str`` enum, Python's ``<`` works and compares the
+       *wire strings*: ``PHI < PII`` is ``True`` because ``"phi" < "pii"``.  That
+       is alphabetical, not a judgement about sensitivity, and
+       ``test_ordering_comparison_is_alphabetical_not_a_risk_scale`` pins it so
+       nobody mistakes it for one.  Never gate a routing decision on ``<``/``>``.
+    """
+
+    INTERNAL = "internal"
+    SENSITIVE = "sensitive"
+    PII = "pii"
+    PHI = "phi"
+    REGULATED = "regulated"
+
+    @property
+    def is_restricted(self) -> bool:
+        """Whether this tier needs an instrument (BAA/DPA/residency) behind it.
+
+        ``True`` for :attr:`PII`, :attr:`PHI` and :attr:`REGULATED` — the three
+        tiers for which ``routing-compliance-intersection`` D3 rules that an
+        absent or unparseable adapter declaration FAILS CLOSED.  Exposed so the
+        engine states that set once rather than re-listing it per rule.
+        """
+        return self in _RESTRICTED
+
+
+#: Tiers an unknown clearance set must never be assumed to cover (rci D3: an
+#: absent or unparseable adapter declaration fails CLOSED for these).  Declared
+#: here so the engine, the bridge and the operator surface share one list.
+_RESTRICTED: frozenset[DataClassification] = frozenset(
+    {
+        DataClassification.PII,
+        DataClassification.PHI,
+        DataClassification.REGULATED,
+    }
+)
+
 
 #: The v1 routing rules, in evaluation order.  ``RoutingDecision.rule_matched``
 #: names the rule that produced the decision, and the router's engine, the
@@ -115,3 +180,96 @@ class RoutingDecision:
             )
         if self.cost_estimate_usd is not None and self.cost_estimate_usd < 0:
             raise ValueError("RoutingDecision.cost_estimate_usd must be non-negative")
+
+
+@dataclass(frozen=True)
+class RoutingRequest:
+    """What the bridge sends the router at session start.
+
+    Ten fields: the nine from ``otaman-router-v1-design`` research task 1.2, plus
+    :attr:`program`, without which the lifecycle gate at ``spec.md:244`` cannot be
+    evaluated at all (router-agent, 20261225T161040).
+
+    The bridge populates every field from its session context and JWT claims and
+    is the authority on their correctness; the router validates shape, not
+    provenance.  Note in particular that ``org_id``'s slug grammar is NOT checked
+    here — the bridge validates it before constructing the request, and core
+    re-deriving that grammar would be a second definition of it.
+    """
+
+    session_id: str
+    """Correlation key for this session, echoed into the audit log and into
+    :attr:`RoutingDecision.routing_id`'s suffix.  Opaque; a UUID is recommended."""
+
+    org_id: str
+    """Organisation slug selecting the per-org ``routing.yaml`` overlay.  In Mode 1
+    (CE, no Zitadel) the bridge synthesises it from ``OtamanRoots.org.slug``, which
+    may be the synthesised ``"default"``."""
+
+    task_classification: DataClassification
+    """Sensitivity of the data this session will handle, assessed by the bridge
+    from the org's compliance posture, the task type, the tools requested and the
+    user's role.  Drives compliance (rule 1) — the safety-critical rule."""
+
+    task_type: str
+    """Free-form label for the kind of work (``"code_review"``, ``"summarise"``).
+    Drives specialisation (rule 2) via ``routing.yaml``, so new task types need no
+    code change; unknown values fall through to the default rule without error."""
+
+    timestamp: datetime
+    """When the request was made.  Must be timezone-aware — a naive datetime is
+    refused rather than assumed UTC, because the audit trail and future
+    budget-window maths cannot be correct about an ambiguous instant."""
+
+    user_id: str | None = None
+    """Authenticated user (Zitadel ``sub``); ``None`` in Mode 1, where there are no
+    authenticated users.  Audit trail only in v1."""
+
+    roles: tuple[str, ...] = ()
+    """Roles asserted in the JWT; empty in Mode 1.
+
+    **Carried but unread.** No v1 rule consults this (router-agent,
+    20261225T161040). It is here so the audit trail is complete and so v2 need not
+    change the wire format — but nothing honours it today, and a role-based
+    expectation built on it will silently not be enforced."""
+
+    cost_budget_remaining_usd: float | None = None
+    """Remaining budget in USD.  ``None`` means no budget constraint — rule 3
+    still prefers the cheapest eligible backend but enforces no ceiling.  Distinct
+    from ``0.0``, which is a real exhausted budget."""
+
+    preferred_harness: str | None = None
+    """A caller's hint, applied only as a tie-break after rules 1-3.  If the
+    preferred harness is not compliant, it is ignored and the compliant result is
+    returned — the hint can never widen what compliance permits."""
+
+    program: str | None = None
+    """Program identity, for the lifecycle gate at ``spec.md:244``.
+
+    ``None`` means no gate: the program is treated as ``active``, which is the
+    Mode 1 / single-program CE case.  Core supplies the field and the read point
+    (:func:`otaman_core.lifecycle.read_program_state`); the ENGINE applies the
+    rule, because ``limited -> serve`` / ``suspended -> 409`` / ``archived ->
+    drop + 409`` are HTTP outcomes and core has no business deciding those."""
+
+    def __post_init__(self) -> None:
+        for name in ("session_id", "org_id", "task_type"):
+            value = getattr(self, name)
+            if not value or not value.strip():
+                raise ValueError(f"RoutingRequest.{name} is required")
+        if not isinstance(self.task_classification, DataClassification):
+            raise TypeError(
+                "RoutingRequest.task_classification must be a DataClassification, "
+                f"not {type(self.task_classification).__name__} — a bare string "
+                "would be compared by equality against a vocabulary it is not "
+                "checked against"
+            )
+        if self.cost_budget_remaining_usd is not None and self.cost_budget_remaining_usd < 0:
+            raise ValueError("RoutingRequest.cost_budget_remaining_usd must be non-negative")
+        if self.timestamp.tzinfo is None:
+            raise ValueError("RoutingRequest.timestamp must be timezone-aware (use UTC)")
+        if self.program is not None and not self.program.strip():
+            raise ValueError(
+                "RoutingRequest.program must be a non-empty slug or None; an empty "
+                "string would read as 'no gate' while looking like a real program"
+            )

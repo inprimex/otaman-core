@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from otaman_core import routing
-from otaman_core.routing import ROUTING_RULES, RoutingDecision
+from otaman_core.routing import (
+    ROUTING_RULES,
+    DataClassification,
+    RoutingDecision,
+    RoutingRequest,
+)
 
 SRC = Path(routing.__file__).parent
 
@@ -79,40 +85,168 @@ class TestRoutingDecision:
 
 
 class TestVocabularySeam:
-    """Core does NOT own the compliance vocabulary — design D2.
+    """Core OWNS the compliance vocabulary — rci design D2 as corrected 2026-12-25.
 
-    The mirror, from core's side, of otaman-adapters' TestComplianceVocabularySeam
-    and otaman-router's test_vocabulary_seam. Those lock the owning repo's names
-    and the router's abstention; this locks the fact that the kernel has not
-    quietly become a third definition of the enum that adjudicates PHI routing.
+    This class used to assert the opposite. D2 originally placed the vocabulary in
+    otaman-adapters; the correction separated the *declaration*
+    (``AdapterCapabilities.compliance``, still adapters') from the *vocabulary*
+    (this enum, now core's). The seam still exists — it just points the other way,
+    and the thing it guards is unchanged: exactly ONE definition of the enum that
+    adjudicates PHI routing.
     """
 
-    def test_core_defines_no_data_classification(self) -> None:
+    def test_core_is_the_single_home(self) -> None:
+        assert DataClassification.__module__ == "otaman_core.routing"
+
+    def test_exactly_one_definition_in_this_repo(self) -> None:
         offenders = [
             path.relative_to(SRC).as_posix()
             for path in SRC.rglob("*.py")
             if "class DataClassification" in path.read_text(encoding="utf-8")
         ]
-        assert offenders == [], (
-            "DataClassification is owned by otaman_adapters.capabilities (D2); "
-            f"re-homing it needs a contract change, not an import fix: {offenders}"
+        assert offenders == ["routing.py"], (
+            f"the vocabulary must be defined once, in routing.py; found: {offenders}"
         )
 
-    def test_core_takes_no_first_party_dependency_to_get_the_vocabulary(self) -> None:
+    def test_core_still_takes_no_first_party_dependency(self) -> None:
+        """The move was INTO the kernel, so the kernel must not import upward."""
         deps = (SRC.parents[1] / "pyproject.toml").read_text(encoding="utf-8")
-        assert "otaman-adapters" not in deps and "otaman_adapters" not in deps, (
-            "the kernel must not depend on a layer above it; if RoutingRequest "
-            "needs the vocabulary, that is spec-agent's ruling to make"
+        assert "otaman-adapters" not in deps and "otaman_adapters" not in deps
+        source = (SRC / "routing.py").read_text(encoding="utf-8")
+        # Mentioning adapters in prose is correct and expected — the docstring
+        # explains where the enum came from. Only an IMPORT re-creates the cycle.
+        imports = [
+            line
+            for line in source.splitlines()
+            if line.startswith(("import ", "from ")) and "otaman_adapters" in line
+        ]
+        assert imports == [], (
+            "core defines the vocabulary now; importing it back from adapters "
+            f"would re-create the cycle the correction removed: {imports}"
         )
 
-    def test_routing_request_is_held_not_forgotten(self) -> None:
-        """If RoutingRequest lands, it must not smuggle in an untyped vocabulary."""
-        source = (SRC / "routing.py").read_text(encoding="utf-8")
-        if "class RoutingRequest" in source:
-            assert "task_classification: str" not in source, (
-                "task_classification typed str reintroduces the free-form "
-                "security-vocabulary defect (llm_router.py:214 vs :231-235)"
-            )
+    def test_wire_values_are_byte_identical_to_the_definition_replaced(self) -> None:
+        """Migration is a drop-in import change, not a data change.
+
+        These five strings were measured out of otaman_adapters.capabilities
+        before the move. If this fails, every persisted routing.yaml and audit
+        record in the fleet disagrees with the kernel.
+        """
+        assert [c.value for c in DataClassification] == [
+            "internal",
+            "sensitive",
+            "pii",
+            "phi",
+            "regulated",
+        ]
+        assert issubclass(DataClassification, str)
+
+    def test_str_rendering_is_preserved_not_modernised(self) -> None:
+        """enum.StrEnum would render 'phi'; the replaced definition rendered this."""
+        assert str(DataClassification.PHI) == "DataClassification.PHI"
+
+
+class TestDataClassification:
+    def test_restricted_tiers_are_the_three_that_fail_closed(self) -> None:
+        """rci D3: absent/unparseable declaration denies these three."""
+        assert sorted(c.value for c in DataClassification if c.is_restricted) == [
+            "phi",
+            "pii",
+            "regulated",
+        ]
+
+    def test_internal_and_sensitive_are_not_restricted(self) -> None:
+        assert not DataClassification.INTERNAL.is_restricted
+        assert not DataClassification.SENSITIVE.is_restricted
+
+    def test_ordering_comparison_is_alphabetical_not_a_risk_scale(self) -> None:
+        """The documented trap, pinned so it cannot be mistaken for a judgement.
+
+        Inherited from ``str``, so ``<`` silently works and compares wire strings.
+        PHI < PII is True only because "phi" < "pii". The research document is
+        explicit that PII and PHI are distinct frameworks of equal weight and that
+        an ordered API would be unsafe — so rules take a MEMBERSHIP check.
+        """
+        assert DataClassification.PHI < DataClassification.PII
+        assert DataClassification.REGULATED < DataClassification.SENSITIVE
+        # ...neither of which means what the ordering appears to say.
+
+
+class TestRoutingRequest:
+    @staticmethod
+    def _request(**overrides: object) -> RoutingRequest:
+        kwargs: dict[str, object] = {
+            "session_id": "sess-abc123",
+            "org_id": "org-acme",
+            "task_classification": DataClassification.INTERNAL,
+            "task_type": "code_review",
+            "timestamp": datetime(2026, 12, 25, 16, 0, tzinfo=UTC),
+        }
+        kwargs.update(overrides)
+        return RoutingRequest(**kwargs)  # type: ignore[arg-type]
+
+    def test_the_ten_fields_of_the_stated_set(self) -> None:
+        assert set(RoutingRequest.__dataclass_fields__) == {
+            "session_id",
+            "org_id",
+            "user_id",
+            "roles",
+            "task_classification",
+            "task_type",
+            "cost_budget_remaining_usd",
+            "preferred_harness",
+            "timestamp",
+            "program",
+        }
+
+    def test_minimal_construction_and_defaults(self) -> None:
+        r = self._request()
+        assert r.roles == ()
+        assert r.user_id is None
+        assert r.program is None
+        assert r.cost_budget_remaining_usd is None
+        assert r.preferred_harness is None
+
+    def test_is_frozen(self) -> None:
+        with pytest.raises(FrozenInstanceError):
+            self._request().org_id = "other"  # type: ignore[misc]
+
+    @pytest.mark.parametrize("name", ["session_id", "org_id", "task_type"])
+    @pytest.mark.parametrize("bad", ["", "  "])
+    def test_required_strings_reject_empty(self, name: str, bad: str) -> None:
+        with pytest.raises(ValueError, match=f"RoutingRequest.{name} is required"):
+            self._request(**{name: bad})
+
+    def test_a_bare_string_classification_is_refused(self) -> None:
+        """The whole point of the move: the field is typed, not free-form."""
+        with pytest.raises(TypeError, match="must be a DataClassification"):
+            self._request(task_classification="phi")
+
+    def test_a_plausible_but_wrong_spelling_is_refused(self) -> None:
+        with pytest.raises(TypeError, match="must be a DataClassification"):
+            self._request(task_classification="PHI")
+
+    def test_naive_timestamp_is_refused_not_assumed_utc(self) -> None:
+        with pytest.raises(ValueError, match="must be timezone-aware"):
+            self._request(timestamp=datetime(2026, 12, 25, 16, 0))
+
+    def test_negative_budget_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="cost_budget_remaining_usd must be non"):
+            self._request(cost_budget_remaining_usd=-1.0)
+
+    def test_exhausted_budget_is_not_the_same_as_unbounded(self) -> None:
+        assert self._request(cost_budget_remaining_usd=0.0).cost_budget_remaining_usd == 0.0
+        assert self._request().cost_budget_remaining_usd is None
+
+    def test_program_none_means_no_gate_but_empty_string_is_refused(self) -> None:
+        assert self._request(program=None).program is None
+        assert self._request(program="otaman-dev").program == "otaman-dev"
+        with pytest.raises(ValueError, match="non-empty slug or None"):
+            self._request(program="   ")
+
+    def test_org_id_grammar_is_the_bridges_job_not_cores(self) -> None:
+        """Documented deliberately: core must not re-derive the slug grammar."""
+        assert self._request(org_id="NOT a slug!!").org_id == "NOT a slug!!"
 
 
 class TestComplianceClearedIsNotOverclaimed:
