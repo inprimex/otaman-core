@@ -168,6 +168,29 @@ class RoutingDecision:
     (``routing.yaml`` ``cost.source: none``) — which is distinct from a
     genuinely estimated ``0.0``."""
 
+    budget_warning: bool = False
+    """The served route EXCEEDS the remaining budget, under soft enforcement.
+
+    ``True`` only in the case ``spec.md:186-188`` describes: ``cost.budget_enforcement``
+    is ``soft``, the cheapest eligible backend would exceed
+    ``RoutingRequest.cost_budget_remaining_usd``, and the router serves it anyway
+    with ``200 OK``.  Every other path leaves it ``False``:
+
+    * within budget — nothing to warn about;
+    * no budget set (``cost_budget_remaining_usd is None``) — the cost rule
+      returns ``None`` and evaluation falls through (``spec.md:190-192``), so it
+      never forms an opinion;
+    * ``hard`` enforcement over budget — the router returns ``409 Conflict``
+      (``spec.md:166``) and there is no decision to carry a field.
+
+    So ``False`` means "no overage", not "not checked", and the absence of a
+    warning is load-bearing rather than merely a default.
+
+    Added by spec-agent's ruling on router-agent's SCR (20261225T202947): the
+    requirement at ``spec.md:168`` was already live and the type was incomplete —
+    "soft enforcement that cannot report itself is not soft enforcement, it is
+    silent enforcement"."""
+
     def __post_init__(self) -> None:
         for name in ("harness", "backend", "model", "routing_id"):
             value = getattr(self, name)
@@ -180,6 +203,18 @@ class RoutingDecision:
             )
         if self.cost_estimate_usd is not None and self.cost_estimate_usd < 0:
             raise ValueError("RoutingDecision.cost_estimate_usd must be non-negative")
+        if self.budget_warning and self.cost_estimate_usd is None:
+            # A warning asserts the route EXCEEDS a budget, which cannot be known
+            # without an estimate: with cost tracking off the rule has no pricing
+            # and returns None rather than an opinion (spec.md:190-192). Refusing
+            # the pair keeps "warned" from being readable as "we think it is
+            # expensive but did not measure" -- the same distinction
+            # cost_estimate_usd=None vs 0.0 already draws.
+            raise ValueError(
+                "RoutingDecision.budget_warning is True with cost_estimate_usd=None: "
+                "a budget overage cannot be asserted without an estimate. With cost "
+                "tracking disabled the cost rule abstains rather than warning."
+            )
 
 
 @dataclass(frozen=True)
