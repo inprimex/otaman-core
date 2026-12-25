@@ -7,6 +7,16 @@ nothing else (not commit messages, not PR bodies, not source strings) reaches
 the notes. See `release-notes-sibling-coverage`.
 
 **Filename:** `<pr>.<category>.md` (e.g. `71.feature.md`)
+
+> Use the number of the PR this fragment ships in, **not** the next number you
+> expect to get. An open PR can already hold it — dependabot's sat on `148` while
+> `#149` was being written, so `148.feature.md` described `#149`'s work and
+> pointed the release notes at an unrelated, unmerged dependency bump. A squash
+> that lands another branch's commits can move it too: `157.feature.md` named a
+> PR that was closed after its content shipped in `#158`. Both were corrected by
+> rename; if the number is already taken or the PR is still open when you write
+> the fragment, check before you commit it — `gh pr view <n>` costs a second and
+> the wrong number is a wrong link in a customer-facing release note.
 **Categories:** `feature` · `fix` · `doc` · `removal` · `misc`
 
 Write the line for someone running Otaman, not for the reviewer:
