@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -900,3 +901,70 @@ class TestTheRecipientExemptionHasONEHome:
         from otaman_core.validate_message import NON_AGENT_RECIPIENTS
 
         assert set(NON_AGENT_RECIPIENTS) == {"human", "all"}
+
+
+class TestZeroMessagesIsNotAPass:
+    """`--all` over a directory with no messages must NOT exit 0.
+
+    no-silent-success clause 2: an unperformed check never renders OK. The text
+    was already honest ("No message files found.") but the exit code was 0, which
+    is indistinguishable from "every message is valid" — so a CI job or script
+    gating on this passed having validated nothing.
+
+    Same shape as cli-agent's `otaman doctor --json` report (20261226T052625):
+    22 of 58 checks silently skipped, 3 real FAILs hidden, and the run still
+    looked like a report. Theirs was worse — a flag read as a directory — but the
+    family is one: a run that checked nothing reporting success.
+
+    Safe to return non-zero: measured 2026-12-26, every consumer in the fleet
+    uses the library entry points and nothing invokes this CLI path.
+    """
+
+    def _run(self, cwd: Path) -> subprocess.CompletedProcess[str]:
+        src = Path(__file__).resolve().parents[1] / "src"
+        return subprocess.run(
+            [sys.executable, "-m", "otaman_core.validate_message", ".", "--all"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=cwd,
+            env={**os.environ, "PYTHONPATH": str(src)},
+            stdin=subprocess.DEVNULL,
+        )
+
+    def test_an_empty_bus_directory_is_refused(self, tmp_path: Path) -> None:
+        (tmp_path / ".agents" / "bus" / "active").mkdir(parents=True)
+        proc = self._run(tmp_path)
+        assert proc.returncode != 0, (
+            "zero messages validated exited 0, which a gating script reads as "
+            f"'all valid'. Output: {(proc.stdout + proc.stderr)[:200]!r}"
+        )
+        assert "nothing was validated" in (proc.stdout + proc.stderr), (
+            "the refusal must say that nothing was checked, not merely that no "
+            "files were found — the reader needs to know the verdict is vacuous"
+        )
+
+    def test_one_valid_message_still_passes_and_states_the_count(self, tmp_path: Path) -> None:
+        """Guard the other side: the refusal must not swallow the success path.
+
+        The count in the output is the clause-2 half that was already correct —
+        "All 1 message(s) valid" says how many, so a pass cannot be vacuous.
+        """
+        active = tmp_path / ".agents" / "bus" / "active"
+        active.mkdir(parents=True)
+        (active / "20261226T000000-core-agent-to-cli-agent-probe.md").write_text(
+            "---\n"
+            "id: 20261226T000000-core-agent-to-cli-agent-probe\n"
+            "from: core-agent\n"
+            "to: cli-agent\n"
+            "type: info\n"
+            "timestamp: 2026-12-26T00:00:00+00:00\n"
+            "---\n\n"
+            "## Subject: probe\n\nbody\n",
+            encoding="utf-8",
+        )
+        proc = self._run(tmp_path)
+        assert proc.returncode == 0, (proc.stdout + proc.stderr)[:300]
+        assert "1 message" in proc.stdout, (
+            f"a pass must state the count it validated: {proc.stdout[:200]!r}"
+        )
