@@ -750,8 +750,24 @@ def main() -> int:
         return 2
 
     if not files_to_check:
-        print("No message files found.")
-        return 0
+        # Zero messages validated is NOT a pass. no-silent-success clause 2: an
+        # unperformed check never renders OK. The text was already honest, but
+        # exit 0 is indistinguishable from "every message is valid", so a CI job
+        # or script gating on this passed having checked nothing — which is the
+        # shape cli-agent reported in `otaman doctor --json` (22 of 58 checks
+        # skipped, 3 FAILs hidden, 20261226T052625).
+        #
+        # Safe to return non-zero: measured 2026-12-26, every consumer in the
+        # fleet uses the LIBRARY entry points (validate_message_content,
+        # validate_message_before_write, load_known_agents) and nothing invokes
+        # this `--all` CLI path programmatically.
+        print(
+            f"ERROR: no message files found under {target} — nothing was validated, "
+            "so this is not a pass. Point --all at a directory containing *.md bus "
+            "messages, or validate a single file by path.",
+            file=sys.stderr,
+        )
+        return 2
 
     # Try to load known agents for richer validation
     project_root = find_project_root(target)
