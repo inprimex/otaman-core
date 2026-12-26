@@ -120,8 +120,27 @@ def test_help_answers_with_usage_and_exit_zero(module: str, argv: tuple[str, ...
         f"a non-zero exit means it was rejected or fell through to the work. "
         f"Output: {combined[:200]!r}"
     )
-    assert "usage:" in proc.stdout.lower(), (
+    # Pinned to THIS module as the producer, not merely to the word "usage".
+    #
+    # cli-agent's counter-case (20261226T024159) bounds the direction asymmetry:
+    # a REQUIREMENT phrase fails closed on wording but OPEN on a different
+    # PRODUCER of the same wording. Their #360 guard required "usage" in the
+    # output of `<verb> <action> --help`; `otaman human remove --help` reached a
+    # sudo call and SUDO PRINTED ITS OWN USAGE, satisfying the requirement while
+    # the test executed sudo to get there.
+    #
+    # Core is exposed to the same shape in one module: changelog_fragment runs
+    # `git` via subprocess (:310), and git prints "usage: git ..." on a bad
+    # invocation. argparse answers --help long before that today, so it is
+    # unreachable — which is exactly the state cli's was in until it was not.
+    # Requiring the module's own name makes another producer's usage insufficient.
+    out = proc.stdout.lower()
+    assert "usage:" in out, (
         f"`{' '.join(argv)}` printed no usage on stdout. Output: {combined[:200]!r}"
+    )
+    assert f"otaman_core.{module}" in out, (
+        f"{module} printed a usage line that does not name itself, so the usage may "
+        f"have come from another producer (git, sudo, a shell). Output: {out[:200]!r}"
     )
 
 
