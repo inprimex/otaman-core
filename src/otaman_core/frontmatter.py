@@ -21,7 +21,7 @@ out — no file I/O, so callers keep their own reading and caching.
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import yaml
@@ -116,18 +116,38 @@ def parse_bus_timestamp(value: Any) -> datetime | None:
     or unparseable value — the honest "no usable timestamp" the writer validation
     (:mod:`otaman_core.validate_message`) now refuses up front, rather than a message
     that cannot be aged or ordered.
+
+    AWARE IS A GUARANTEE, not a description of the input (fixed 2026-12-26).  The
+    first line of this docstring has always promised an aware datetime; the body
+    returned whatever ``fromisoformat`` produced, so an offsetless value came back
+    NAIVE.  Three consumers read the promise and inherited a
+    ``can't compare offset-naive and offset-aware datetimes`` TypeError —
+    plugin-agent's halted-session check crashed on it fleet-wide in a checkout
+    (20261226T204111), and cli-agent and core-agent each prescribed this parser as
+    the fix for it while it could not have delivered one.  An offsetless bus
+    timestamp has no legitimate meaning: every producer writes
+    ``datetime.now(UTC).isoformat()`` and every bus stem is a UTC instant by
+    construction, so a missing offset is truncation or corruption, never a local
+    time.  It is therefore read as UTC rather than handed on naive.
+
+    QUOTES ARE STRIPPED.  Measured on the live bus 2026-12-26: 6665 ``timestamp:``
+    values are bare and 43 are quoted, and every one of the 43 returned ``None``
+    here — unparseable, silently, for messages the writer validation accepts.  The
+    docstring already states that the regex/string readers hand over a str; those
+    readers hand over the line as written, quotes included.
     """
     if isinstance(value, datetime):
-        return value
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
     if not isinstance(value, str):
         return None
-    text = value.strip()
+    text = value.strip().strip("'\"").strip()
     if not text:
         return None
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
         return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 __all__ = [
