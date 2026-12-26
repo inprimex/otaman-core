@@ -139,8 +139,17 @@ def test_help_answers_with_usage_and_exit_zero(module: str, argv: tuple[str, ...
         f"`{' '.join(argv)}` printed no usage on stdout. Output: {combined[:200]!r}"
     )
     assert f"otaman_core.{module}" in out, (
-        f"{module} printed a usage line that does not name itself, so the usage may "
-        f"have come from another producer (git, sudo, a shell). Output: {out[:200]!r}"
+        f"{module}'s usage line does not name itself. Two causes, and the message "
+        f"cannot tell them apart:\n"
+        f"  (a) the usage came from ANOTHER PRODUCER — git, sudo, a shell — which is "
+        f"what this assertion exists to catch;\n"
+        f"  (b) {module} is an ALIAS that deliberately prints another module's usage. "
+        f"Core has none today (verified: all four name themselves), but otaman-cli has "
+        f"six — `iam` prints `otaman whoami` — and they had to require the PROGRAM "
+        f"rather than the verb for exactly that reason (cli #382, 20261226T032430).\n"
+        f"If you are adding an alias, weaken this to the shared prefix rather than "
+        f"deleting it; the producer bound is the part worth keeping.\n"
+        f"Output: {out[:200]!r}"
     )
 
 
