@@ -41,6 +41,38 @@ from typing import Protocol
 SUPPORTED_HARNESSES: tuple[str, ...] = ("claude-code",)
 
 
+#: The ``platform.yaml`` key under which a program declares which credentials its
+#: agents need — ``harness-credential-cascade`` seam 5.1.
+#:
+#: THE KEY IS THE SEAM, NOT THE VALUES.  What a program declares under it
+#: (``ANTHROPIC_API_KEY``, and whatever a future harness needs) is program data
+#: and differs per program; design.md:134 records that only ``claude-code`` has
+#: had its credential shape measured, so the names cannot be a constant.  The
+#: KEY is shared by three implementations in three repos and must be spelled
+#: once:
+#:
+#: * ``otaman-cli`` reads it to know what to export from ``launch.sh.j2`` (3.x)
+#: * ``otaman-deploy`` reads it to know what to seed in ``tenant-init.sh`` (4.x)
+#: * ``otaman-runner`` reads it to resolve at spawn in ``build_env`` (4b.x)
+#:
+#: 5.1 forbids any of them carrying a literal, after the VERDICTS incident;
+#: ``release-completeness-gate`` 1.4 is the rule it exists for.  Import this,
+#: never restate ``"harness_credentials"``.
+#:
+#: Shape, beside ``test-environment:`` per design D3::
+#:
+#:     harness_credentials:
+#:       - ANTHROPIC_API_KEY
+#:
+#: On a missing import, a consumer SHALL REFUSE rather than degrade the
+#: credential feature off (ruled for 5.1, 20261226T232455): a missing constant
+#: means the two sides of the seam are not the same build, which is a strictly
+#: worse condition than the unresolvable credential 4b.3 already requires a
+#: refusal for, and a silent degrade is indistinguishable from a program that
+#: declared nothing — a legitimate state.
+OTAMAN_HARNESS_CREDENTIALS_KEY: str = "harness_credentials"
+
+
 class SpawnMode(str, Enum):  # noqa: UP042 — str-mixin kept for stable cross-repo value serialization
     """How the spawned session is wrapped for the user.
 
@@ -218,6 +250,7 @@ class BackendError(RuntimeError):
 
 __all__ = [
     "SUPPORTED_HARNESSES",
+    "OTAMAN_HARNESS_CREDENTIALS_KEY",
     "SpawnMode",
     "BackendConfig",
     "SpawnRequest",

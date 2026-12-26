@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from otaman_core.spawn import (
+    OTAMAN_HARNESS_CREDENTIALS_KEY,
     SUPPORTED_HARNESSES,
     AttachInfo,
     BackendConfig,
@@ -291,3 +292,35 @@ class TestSupportedHarnessesIsDeclaredNotLiteral:
             assert req.harness == "gemini"
         finally:
             spawn_mod.SUPPORTED_HARNESSES = original
+
+
+class TestHarnessCredentialsKeyIsTheSeam:
+    """`harness-credential-cascade` 5.1 — one key, three repos, no literals.
+
+    cli exports from it, deploy seeds from it, runner resolves from it. 5.1
+    forbids any side carrying a literal after the VERDICTS incident, so the
+    value and the export are both pinned here: a consumer that imports this
+    cannot drift from a consumer that imports this, and the only way to drift
+    is to stop importing it.
+    """
+
+    def test_the_key_is_the_declared_value(self) -> None:
+        assert OTAMAN_HARNESS_CREDENTIALS_KEY == "harness_credentials"
+
+    def test_it_is_exported_so_three_repos_can_import_it(self) -> None:
+        from otaman_core import spawn
+
+        assert "OTAMAN_HARNESS_CREDENTIALS_KEY" in spawn.__all__, (
+            "three repos import this across a seam; dropping it from __all__ "
+            "makes the import a private-name access that linters will strip"
+        )
+
+    def test_it_is_a_plain_str_not_an_enum_or_path(self) -> None:
+        """Consumers index a parsed mapping with it; a str-mixin enum would key differently."""
+        assert type(OTAMAN_HARNESS_CREDENTIALS_KEY) is str
+
+    def test_it_lives_beside_the_harness_vocabulary_it_belongs_to(self) -> None:
+        """Placement is the contract: design.md points at spawn.py for harness vocabulary."""
+        from otaman_core import spawn
+
+        assert hasattr(spawn, "SUPPORTED_HARNESSES")
