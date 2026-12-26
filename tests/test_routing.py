@@ -132,6 +132,20 @@ class TestVocabularySeam:
         These five strings were measured out of otaman_adapters.capabilities
         before the move. If this fails, every persisted routing.yaml and audit
         record in the fleet disagrees with the kernel.
+
+        NOT THE D2b EQUALITY LOCK, and must not be read as one.  This pins
+        core against a 2026-12-25 SNAPSHOT of adapters' values; it does not
+        read adapters' current definition, so it cannot fail when adapters
+        drifts -- which is the only direction the lock exists to catch.  No
+        test in this class reads otaman_adapters at all.
+
+        rci D2b part 2 requires a test asserting the two enums have identical
+        members and values that FAILS IF THEY DRIFT.  That test does not exist
+        and cannot live here: core's CI has no otaman-adapters checkout, so a
+        sibling-path read would always skip in the one place that gates core's
+        merges.  Nor can it live in adapters, which cannot import core for the
+        same reason the migration is blocked.  It belongs where both repos are
+        present at once.  Reported 20261226T102009; awaiting spec-agent.
         """
         assert [c.value for c in DataClassification] == [
             "internal",
