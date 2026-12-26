@@ -623,6 +623,44 @@ from otaman_core._resolve import (  # noqa: E402 — shared resolver re-export
     find_maestro_root as find_project_root,
 )
 
+#: Every flag this module's CLI accepts, grouped by the branch that reads it.
+#:
+#: ONE definition, read by BOTH the branches and the unknown-flag check. That
+#: coupling is the point: for a hand-rolled parser the if-chain IS the only
+#: description of the flag set, so extracting a constant and leaving the branches
+#: comparing literals would manufacture exactly the duplication cli-agent spent a
+#: night removing from argparse commands (their rule, and its inversion for this
+#: parser style, is register gap 8 / cli #379).
+KNOWN_CLI_FLAGS: dict[str, tuple[str, ...]] = {
+    "help": ("-h", "--help"),
+    "stdin": ("--stdin",),
+    "all": ("--all",),
+}
+
+_ALL_KNOWN_FLAGS: frozenset[str] = frozenset(
+    flag for group in KNOWN_CLI_FLAGS.values() for flag in group
+)
+
+
+def _unknown_flags(argv: list[str]) -> list[str]:
+    """Flag-shaped tokens this CLI does not accept, in order, deduped.
+
+    A bare ``-`` means stdin by convention and a negative number is not a
+    mistyped flag, so neither counts — the same two exemptions
+    :mod:`otaman_core.argparse_flags` makes for argparse commands.
+    """
+    out: list[str] = []
+    for token in argv:
+        if not token.startswith("-") or token == "-":
+            continue
+        if token in _ALL_KNOWN_FLAGS or token in out:
+            continue
+        if re.fullmatch(r"-\d+(?:\.\d+)?", token):
+            continue
+        out.append(token)
+    return out
+
+
 _USAGE = """usage: python3 -m otaman_core.validate_message <target> [--all]
        python3 -m otaman_core.validate_message --stdin
 
@@ -645,11 +683,25 @@ def main() -> int:
     # 7 of 72 verbs (cli #357/#358), and on installed v0.5.24
     # `otaman human remove --help` reaches the sudo mechanism and reports
     # "[+] removed --help" (cli broadcast 20261225T180802, fixed cli #360).
-    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+    if any(a in KNOWN_CLI_FLAGS["help"] for a in sys.argv[1:]):
         print(_USAGE, end="")
         return 0
 
-    if len(sys.argv) >= 2 and sys.argv[1] == "--stdin":
+    # A flag-shaped token core does not know is a TYPO, not a path. Without this
+    # it is taken as the target and reported as "Not found: <cwd>/--al", sending
+    # the reader after a file they never named. Last instance in the fleet of the
+    # class cli closed across all 72 of its verbs tonight (#360-#378).
+    if unknown := _unknown_flags(sys.argv[1:]):
+        print(
+            f"ERROR: unknown option(s) {', '.join(unknown)}. "
+            f"This command accepts {', '.join(sorted(_ALL_KNOWN_FLAGS))} "
+            "and a target path.",
+            file=sys.stderr,
+        )
+        print(_USAGE.rstrip(), file=sys.stderr)
+        return 2
+
+    if len(sys.argv) >= 2 and sys.argv[1] in KNOWN_CLI_FLAGS["stdin"]:
         # Validate content read from stdin, without a file on disk. Intended
         # for a PreToolUse hook to shell out to before allowing a Write/Edit
         # into .agents/bus/** to complete (F012): e.g.
@@ -675,7 +727,7 @@ def main() -> int:
         return 2
 
     target = Path(sys.argv[1]).resolve()
-    validate_all = "--all" in sys.argv
+    validate_all = any(a in KNOWN_CLI_FLAGS["all"] for a in sys.argv)
 
     # Determine what to validate
     files_to_check: list[Path] = []
