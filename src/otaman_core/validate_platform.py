@@ -13,6 +13,7 @@ Exit codes:
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -240,6 +241,31 @@ def validate_connections(config: dict[str, Any]) -> list[str]:
     return errors
 
 
+#: Every flag this module's CLI accepts. ONE definition, read by BOTH the
+#: branch below and the unknown-flag check — see the longer note in
+#: :mod:`otaman_core.validate_message` for why that coupling is the point for a
+#: hand-rolled parser (register gap 8 / cli #379).
+KNOWN_CLI_FLAGS: dict[str, tuple[str, ...]] = {"help": ("-h", "--help")}
+
+_ALL_KNOWN_FLAGS: frozenset[str] = frozenset(
+    flag for group in KNOWN_CLI_FLAGS.values() for flag in group
+)
+
+
+def _unknown_flags(argv: list[str]) -> list[str]:
+    """Flag-shaped tokens this CLI does not accept, in order, deduped."""
+    out: list[str] = []
+    for token in argv:
+        if not token.startswith("-") or token == "-":
+            continue
+        if token in _ALL_KNOWN_FLAGS or token in out:
+            continue
+        if re.fullmatch(r"-\d+(?:\.\d+)?", token):
+            continue
+        out.append(token)
+    return out
+
+
 _USAGE = """usage: python3 -m otaman_core.validate_platform [platform.yaml]
 
 Validate a platform.yaml against the canonical schema.
@@ -253,9 +279,21 @@ def main() -> int:
     # --help must ANSWER, not be read as the config path (see the matching note in
     # validate_message.main). Without this, `--help` reports
     # "Config file not found: --help" and exits 2.
-    if any(a in ("-h", "--help") for a in sys.argv[1:]):
+    if any(a in KNOWN_CLI_FLAGS["help"] for a in sys.argv[1:]):
         print(_USAGE, end="")
         return 0
+
+    # A flag-shaped token is a TYPO, not a config path. Without this it is taken
+    # as the path and reported as "Config file not found: --zzz", which sends the
+    # reader after a file they never named.
+    if unknown := _unknown_flags(sys.argv[1:]):
+        print(
+            f"ERROR: unknown option(s) {', '.join(unknown)}. This command accepts "
+            f"{', '.join(sorted(_ALL_KNOWN_FLAGS))} and an optional platform.yaml path.",
+            file=sys.stderr,
+        )
+        print(_USAGE.rstrip(), file=sys.stderr)
+        return 2
 
     # Determine config path
     if len(sys.argv) > 1:

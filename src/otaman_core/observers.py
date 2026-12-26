@@ -208,6 +208,17 @@ def _main(argv: Sequence[str]) -> int:
     if any(a in ("-h", "--help") for a in argv):
         print(usage)
         return 0
+    # Name what was refused. Printing usage alone leaves the operator to spot
+    # their own typo by eye — cli #373 is the same requirement, and core's own
+    # ratchet caught this one the moment that assertion became mandatory rather
+    # than "names the flag OR prints usage".
+    unknown = [a for a in argv if a.startswith("-") and a != "-"]
+    if unknown:
+        print(
+            f"ERROR: unknown option(s) {', '.join(dict.fromkeys(unknown))}; "
+            "this command accepts --triggers, --triggers-declarable or -h/--help",
+            file=sys.stderr,
+        )
     print(usage, file=sys.stderr)
     return 2
 

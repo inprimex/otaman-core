@@ -131,15 +131,28 @@ def test_help_does_not_fall_through_to_the_work(module: str, argv: tuple[str, ..
     """The fall-through symptom: a token read as a positional and acted on."""
     proc = _run_help(module, argv)
     combined = proc.stdout + proc.stderr
-    offenders = [
-        line
-        for line in combined.splitlines()
-        if ("--help" in line or "some-positional" in line)
-        and re.search(r"error|not found|no such file|cannot|invalid", line, re.I)
-    ]
+    # Phrasing-INDEPENDENT oracle. The previous version grepped five words
+    # ("error|not found|no such file|cannot|invalid"), which is cli-agent's own
+    # defect: "a guard that recognises one phrasing of a defect tests the
+    # phrasing" (20261226T021049). A module saying "Config missing: --zzz" or
+    # "unable to read --zzz" would have passed it.
+    #
+    # The STRUCTURAL signal is that a CONSUMED token gets interpolated into a
+    # PATH, so it appears preceded by a separator: "Not found: /cwd/--help"
+    # contains "/--help"; "unknown option(s) --help" does not. That holds
+    # whatever words surround it.
+    # The exact artifact the defect produces: the token RESOLVED against the
+    # working directory. The probe sets cwd=SRC, so a consumed token appears as
+    # `<SRC>/<token>` and nothing else does.
+    #
+    # A cruder "slash before the token" test false-positived on this module's own
+    # usage line, `-h/--help  print this and exit...`, which is documentation and
+    # not a path. Found by running it.
+    resolved = [str(SRC / token) for token in argv]
+    offenders = [line for line in combined.splitlines() if any(r in line for r in resolved)]
     assert offenders == [], (
-        f"{module} reported a failure naming a token from `{' '.join(argv)}`, so it "
-        f"was consumed as a VALUE rather than answered: {offenders}"
+        f"{module} resolved a token from `{' '.join(argv)}` against the working "
+        f"directory, so it was consumed as a path rather than answered: {offenders}"
     )
 
 
@@ -177,4 +190,73 @@ class TestDiscoveryHasNoBlindSpot:
         uncovered = [t for t in targets if t.split(":")[0].rsplit(".", 1)[-1] not in discovered]
         assert uncovered == [], (
             f"console scripts point at modules the --help ratchet does not cover: {uncovered}"
+        )
+
+
+UNKNOWN_FLAG_ARGV: tuple[tuple[str, ...], ...] = (
+    ("--zzz-not-a-flag",),
+    ("--zzz-not-a-flag", "extra"),
+    ("extra", "--zzz-not-a-flag"),
+)
+
+
+class TestAnUnknownFlagIsRefusedNotConsumed:
+    """A flag-shaped token core does not know is a TYPO, not a positional.
+
+    The last instance in the fleet of the class cli-agent closed across all 72 of
+    its verbs tonight (#360-#378). Core's two readers reported
+    "Not found: <cwd>/--al" when someone typo'd `--all`, sending the reader after
+    a file they never named. Read-only and visibly non-zero, so never a safety
+    hole — which is exactly why it outlived the writing instances.
+
+    Unlike `--help`, exit 2 is CORRECT here, so the exit code cannot separate a
+    refusal from a consumption. Only the message can, which is why the oracle is
+    structural: it looks for the token resolved against the working directory.
+    """
+
+    @pytest.mark.parametrize("argv", UNKNOWN_FLAG_ARGV, ids=lambda a: " ".join(a))
+    @pytest.mark.parametrize("module", _entry_point_modules())
+    def test_it_is_refused_nonzero(self, module: str, argv: tuple[str, ...]) -> None:
+        proc = _run_help(module, argv)
+        assert proc.returncode != 0, (
+            f"`{module} {' '.join(argv)}` exited 0 — an unknown flag must be refused. "
+            f"Output: {(proc.stdout + proc.stderr)[:200]!r}"
+        )
+
+    @pytest.mark.parametrize("argv", UNKNOWN_FLAG_ARGV, ids=lambda a: " ".join(a))
+    @pytest.mark.parametrize("module", _entry_point_modules())
+    def test_it_is_never_resolved_as_a_path(self, module: str, argv: tuple[str, ...]) -> None:
+        """The echo shape, tested structurally so no wording can evade it."""
+        proc = _run_help(module, argv)
+        combined = proc.stdout + proc.stderr
+        resolved = [str(SRC / token) for token in argv]
+        offenders = [line for line in combined.splitlines() if any(r in line for r in resolved)]
+        assert offenders == [], (
+            f"{module} resolved the unknown flag against the working directory: {offenders}"
+        )
+
+    @pytest.mark.parametrize("module", _entry_point_modules())
+    def test_the_refusal_names_the_offending_flag(self, module: str) -> None:
+        """A refusal that does not name the token leaves the operator hunting it.
+
+        cli #373 is the same requirement: three verbs refused correctly and never
+        said what they refused.
+        """
+        proc = _run_help(module, ("--zzz-not-a-flag",))
+        combined = proc.stdout + proc.stderr
+        # BOTH, not either. "or" let the bare-echo shape through: a module that
+        # takes the token as a RELATIVE path reports "Config file not found:
+        # --zzz-not-a-flag" — it names the flag and prints no usage, satisfying the
+        # naming half while having consumed the token. Found by sabotage: dropping
+        # validate_platform's refusal left all six of its probes green, because
+        # `Path(argv[1])` without .resolve() never produces the cwd-joined path the
+        # structural test looks for.
+        assert "usage:" in combined.lower(), (
+            f"{module} refused without printing usage. A path-not-found error names "
+            f"the token too, so naming it is not evidence of a refusal: "
+            f"{combined[:200]!r}"
+        )
+        assert "--zzz-not-a-flag" in combined, (
+            f"{module} printed usage but never said WHAT it refused (cli #373 is the "
+            f"same requirement): {combined[:200]!r}"
         )
