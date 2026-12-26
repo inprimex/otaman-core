@@ -185,6 +185,49 @@ def test_parse_bus_timestamp_accepts_z_suffix():
     assert parse_bus_timestamp("2026-05-28T12:00:00Z") == datetime(2026, 5, 28, 12, 0, tzinfo=UTC)
 
 
+def test_parse_bus_timestamp_is_ALWAYS_aware_including_offsetless_input():
+    """The docstring's first line promises aware; the body used to return what it parsed.
+
+    plugin-agent's halted-session check crashed fleet-wide in a checkout on
+    `can't compare offset-naive and offset-aware datetimes` (20261226T204111), and
+    cli-agent and core-agent each prescribed THIS parser as the fix while it could
+    not have delivered one. These three inputs all came back NAIVE before the fix;
+    only the first was covered by the existing tests, because every pre-existing
+    case already carried an offset.
+    """
+    from datetime import timedelta
+
+    for raw in ("2026-07-09T14:48:59+0000", "2026-10-02T21:52:23", "2026-12-25T08:25:07.4195"):
+        dt = parse_bus_timestamp(raw)
+        assert dt is not None, raw
+        assert dt.tzinfo is not None, f"{raw} came back naive — the TypeError is back"
+        assert dt.utcoffset() == timedelta(0), raw
+
+
+def test_parse_bus_timestamp_strips_quotes_the_bus_really_writes():
+    """43 of 6708 live `timestamp:` values are quoted and every one returned None.
+
+    Measured on the live bus 2026-12-26: 6665 bare, 43 quoted. The docstring says
+    the regex/string readers hand over a str — they hand over the line as written,
+    quotes included, and `.strip()` alone does not remove them.
+    """
+    from datetime import UTC, datetime
+
+    assert parse_bus_timestamp("'2026-09-20T21:18:24Z'") == datetime(
+        2026, 9, 20, 21, 18, 24, tzinfo=UTC
+    )
+    assert parse_bus_timestamp('"2026-09-20T21:18:24+00:00"') == datetime(
+        2026, 9, 20, 21, 18, 24, tzinfo=UTC
+    )
+
+
+def test_parse_bus_timestamp_normalises_an_already_naive_datetime_too():
+    """A YAML loader can hand over a naive datetime; the guarantee must hold there as well."""
+    from datetime import datetime
+
+    assert parse_bus_timestamp(datetime(2026, 1, 1, 0, 0)).tzinfo is not None
+
+
 def test_parse_bus_timestamp_rejects_blank_and_bad():
     assert parse_bus_timestamp("") is None
     assert parse_bus_timestamp("   ") is None
