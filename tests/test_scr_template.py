@@ -243,3 +243,94 @@ def test_bodies_that_answer_nothing_are_hollow(body):
 )
 def test_bodies_with_substance_are_not_hollow(body):
     assert is_hollow(body)[0] is False
+
+
+class TestSectionKeysIsACrossRepoContract:
+    """SECTION_KEYS is consumed by otaman-cli, and one consumer degrades SILENTLY.
+
+    Four consumers as of 2026-12-26 — core's own `spec_gate.py` plus three cli
+    modules: `propose_team.py`, `scr_gate.py`, `spec_gate_surface.py`.
+    cli-agent's `propose` flag guard derives its known-section set from this
+    rather than hardcoding one, precisely so it cannot go stale when core adds a
+    section (20261226T001554).
+
+    The reason this needs a guard and not a comment:
+
+        otaman-cli/src/otaman_cli/spec_gate_surface.py:210
+            sections = tuple(getattr(core, "SECTION_KEYS", ()) or ())
+
+    If core ever drops the export, cli does not fail — it gets an empty tuple and
+    its section handling goes VACUOUS. The consumer cannot detect the loss, so
+    the owner has to.
+
+    `test_section_keys` above pins the VALUES against a literal. That is
+    complementary and does not cover either property here: a hardcoded
+    SECTION_KEYS with the same contents passes it while destroying the derivation
+    cli depends on.
+    """
+
+    def test_it_is_exported(self) -> None:
+        from otaman_core import scr_template
+
+        assert "SECTION_KEYS" in scr_template.__all__, (
+            "SECTION_KEYS left __all__. Three otaman-cli modules import it and one "
+            "falls back to an empty tuple, so dropping it degrades them silently "
+            "rather than breaking them."
+        )
+
+    def test_it_agrees_with_SECTIONS(self) -> None:
+        """Catches drift between the two whenever it occurs.
+
+        Note what this does NOT catch, found by sabotaging it: a hardcoded tuple
+        with today's contents PASSES, because equality cannot distinguish a derived
+        tuple from an equal literal. That is tolerable alone — a frozen copy is
+        harmless until SECTIONS changes, and then this test fires. The source-level
+        check below catches the freeze when it happens instead.
+        """
+        from otaman_core.scr_template import SECTION_KEYS, SECTIONS
+
+        assert SECTION_KEYS == tuple(s.key for s in SECTIONS), (
+            "SECTION_KEYS has drifted from SECTIONS. cli's propose guard derives its "
+            "known-section set from this, so the drift reaches three repos."
+        )
+
+    def test_it_is_computed_from_SECTIONS_rather_than_frozen(self) -> None:
+        """The mechanism, not the value — equality cannot see this one.
+
+        cli relies on SECTION_KEYS tracking SECTIONS automatically: "a hardcoded
+        known-set would go stale the moment core adds a section". A literal with
+        today's contents satisfies every value assertion while removing exactly that
+        property, so this reads the source.
+        """
+        import ast
+        from pathlib import Path
+
+        from otaman_core import scr_template
+
+        src = Path(scr_template.__file__).read_text(encoding="utf-8")
+        assign = next(
+            (
+                n
+                for n in ast.walk(ast.parse(src))
+                if isinstance(n, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "SECTION_KEYS" for t in n.targets)
+            ),
+            None,
+        )
+        assert assign is not None, "no module-level SECTION_KEYS assignment found"
+        assert (
+            isinstance(assign.value, ast.Call)
+            and assign.value.args
+            and isinstance(assign.value.args[0], ast.GeneratorExp)
+        ), (
+            "SECTION_KEYS is no longer computed from SECTIONS — it is assigned a "
+            f"{type(assign.value).__name__}. A frozen copy passes every value test and "
+            "still breaks cli's propose guard at the next section addition."
+        )
+
+    def test_every_section_key_is_unique(self) -> None:
+        """A duplicate key would make the derived tuple shorter than SECTIONS and
+        silently drop a section from every consumer's known set."""
+        from otaman_core.scr_template import SECTION_KEYS, SECTIONS
+
+        assert len(SECTION_KEYS) == len(SECTIONS) == len(set(SECTION_KEYS))
