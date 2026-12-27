@@ -14,6 +14,7 @@ from otaman_core.validate_message import (
     MACHINE_EMITTED_TYPES,
     PRIVILEGED_TYPES,
     VALID_TYPES,
+    subject_refusal,
     validate_message,
     validate_message_before_write,
     validate_message_content,
@@ -968,3 +969,36 @@ class TestZeroMessagesIsNotAPass:
         assert "1 message" in proc.stdout, (
             f"a pass must state the count it validated: {proc.stdout[:200]!r}"
         )
+
+
+class TestSubjectRefusesAnIndentedCliErrorMarker:
+    """hcc/subject-guard: cli's `[!]` splice, distinguished from prose about it.
+
+    `otaman_cli/ui.py:82` prints `f"  {RED}[!]{RESET} {msg}"`, so a cli refusal
+    carries two leading spaces and the indentation travels into a spliced
+    subject. Measured over 2637 distinct live subjects: 5 contain `[!]`, of
+    which 3 are splices (all indented) and 2 are legitimate subjects discussing
+    the marker (both single-spaced) — including cli-agent's own message carrying
+    the ui.py citation. A bare substring check refuses the bug reports.
+    """
+
+    def test_it_refuses_the_three_real_splices(self) -> None:
+        for subject in (
+            "Two   [!] Change name required",
+            "step 2/2 blocked on two premises:   [!] Unknown runner subcommand: status",
+            "dfs 2.2 needs   [!] Change name required",
+        ):
+            reason = subject_refusal(subject)
+            assert reason is not None, subject
+            assert "[!]" in reason
+
+    def test_it_ALLOWS_prose_that_quotes_the_marker_inline(self) -> None:
+        """The guard must not block the reports that fix it."""
+        for subject in (
+            "Confirming the fact your fix needs: [!] is cli UI.error prefix at ui.py:82",
+            "Measured your double-space proposal, the [!] marker catches 6 of 6 splices",
+        ):
+            assert subject_refusal(subject) is None, subject
+
+    def test_a_tab_before_the_marker_is_also_output(self) -> None:
+        assert subject_refusal("blocked:\t\t[!] Change name required") is not None
