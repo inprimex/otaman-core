@@ -269,6 +269,23 @@ SUBJECT_MAX_LEN = 400
 #: and printed its help into it.
 _SUBJECT_USAGE_BANNER = re.compile(r"\busage:\s*otaman\b", re.IGNORECASE)
 
+#: cli's ``UI.error`` marker, INDENTED — the splice fingerprint.
+#:
+#: ``otaman_cli/ui.py:82`` prints ``f"  {RED}[!]{RESET} {msg}"``, so every cli
+#: refusal carries two leading spaces. When bash splices that stderr into a
+#: double-quoted ``--subject``, the indentation travels with it; the marker's own
+#: leading whitespace is what distinguishes OUTPUT from PROSE about the output.
+#:
+#: Measured over 2637 distinct live subjects (2026-12-27): 5 contain ``[!]``.
+#: Requiring 2+ preceding whitespace refuses 3 of 3 splices and allows 2 of 2
+#: legitimate subjects that DISCUSS the marker — including cli-agent's own
+#: message supplying the ui.py citation this pattern rests on. A bare ``[!]``
+#: substring check, which cli-agent proposed as needing no carve-out, would have
+#: refused both of those. The guard must not block the reports that fix it; the
+#: 2026-12-25 incident already included a splice inside a message about splices
+#: (spec-agent 20261225T142906).
+_SUBJECT_CLI_ERROR_SPLICE = re.compile(r"\s{2,}\[!\]")
+
 
 def subject_refusal(subject: str) -> str | None:
     """Why this subject must not be sent, or ``None``.
@@ -307,6 +324,13 @@ def subject_refusal(subject: str) -> str | None:
         return (
             "the subject contains a CLI usage banner, which means a command ran "
             "inside the argument and printed its help into it."
+        )
+    if _SUBJECT_CLI_ERROR_SPLICE.search(subject):
+        return (
+            "the subject contains an INDENTED '[!]' — cli's UI.error marker with its "
+            "own two-space indent (otaman_cli/ui.py:82), which means a command ran "
+            "inside the argument and its refusal was spliced in. Quoting the marker "
+            "inline in prose is fine; it is the leading whitespace that marks output."
         )
     return None
 
