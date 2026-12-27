@@ -157,6 +157,31 @@ class PmInboundEvent:
     ``event_type`` is one of: ``issue_created``, ``issue_updated``,
     ``issue_deleted``.
     ``raw`` carries the full provider payload for callers that need it.
+
+    **An absent optional field is ``None``, never ``""``.** ``issue_subject``,
+    ``new_status`` and ``spec_path`` are ``str | None`` because a webhook may not
+    carry them; an adapter that cannot find one MUST leave it ``None`` rather
+    than normalising to an empty string. This is the same ruling
+    :class:`SpecChange` already makes for ``description`` ("the adapter omits the
+    description field in that case rather than sending an empty string") — stated
+    here because it was not, and a consumer paid for it.
+
+    WHY, measured (adapters-agent 20261227T134053, reproduced here before merge):
+    otaman-bridge branches on this field BOTH ways in one function —
+    ``pm_sync_handler.py:371`` tests ``if spec_path is None`` to RECOVER the value
+    from ``raw``'s custom fields, and ``:389`` tests truthiness to decide whether
+    to emit ``spec-update-requested``. An empty string is falsey but not ``None``,
+    so it skips the recovery AND fails the rule:
+
+        spec_path=""    -> recovery skipped, Rule 1 does not fire, no bus message
+        spec_path=None  -> recovery finds the path, Rule 1 fires
+
+    So ``""`` is strictly worse than absence: it silently disables the fallback
+    that exists to cover exactly the case the adapter just failed at.
+
+    Outbound is deliberately different: :class:`SpecChange.spec_path` is a bare
+    ``str`` because a spec change always has one. Inbound ``| None`` and outbound
+    ``str`` are not drift.
     """
 
     event_type: str
