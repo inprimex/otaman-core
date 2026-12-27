@@ -209,6 +209,39 @@ properties:
           type: string
           minLength: 1
 
+  harness_credentials:
+    type: array
+    description: >-
+      The credential VARIABLE NAMES this program's harness processes require
+      (harness-credential-cascade 2.1/2.2). Names only — never values; a value
+      resolves at the call site through the credential cascade and is never
+      written here. OPTIONAL and additive: a program without this block, or with
+      an empty list, declares nothing and validates exactly as before.
+      The declaration is the ONLY input to exporting a credential — the launcher
+      exports what is declared and nothing else, so a key added to a secrets file
+      for one purpose does not silently reach every agent process (design D3).
+      Canonical home: otaman_core.harness_credentials
+      (parse_harness_credentials); the KEY is OTAMAN_HARNESS_CREDENTIALS_KEY in
+      otaman_core.spawn, which cli/deploy/runner import (seam 5.1) — do not edit
+      the name here without that constant.
+      WHY THIS BLOCK EXISTS AS A SCHEMA PROPERTY AT ALL: it did not, for a while.
+      The constant, the parser and the published shape all shipped in v0.5.28
+      while the schema still refused the key as an additional property, so the
+      declaration was readable by the code that consumes it and ILLEGAL to the
+      schema that guards it — `otaman init` failed validation outright on any
+      program that declared one (spec-agent, measured on tenant e2e01,
+      20261227T112200). The guard against a repeat is
+      test_schema_and_parser_agree_on_each_row plus the root-coverage test over
+      every block-key constant, not this comment.
+      The whitespace in the item pattern is deliberate and matches the parser,
+      which strips before validating: schema and parser must agree in BOTH
+      directions, and tightening here instead would refuse a file the shipped
+      parser accepts.
+    items:
+      type: string
+      description: "A POSIX environment variable name, e.g. ANTHROPIC_API_KEY."
+      pattern: "^\\s*[A-Za-z_][A-Za-z0-9_]*\\s*$"
+
   communication:
     type: object
     required: [bus_path, format]
