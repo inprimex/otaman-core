@@ -398,3 +398,40 @@ class TestExtractorCorpusFixes:
         body = f"## Subject: x\n\n### Routing\n{routing}\n"
         m = proposal_from_scr(body)
         assert m["affected_repos"] == ["otaman-specs", "otaman-cli"]  # cli-agent dropped
+
+
+class TestAMissingDerivedFieldNamesItsDerivation:
+    """A refusal must name the cause it actually has.
+
+    `affected_repos` is DERIVED from the Routing prose and the mapping value is
+    overwritten unconditionally, so "required field is missing or empty" pointed
+    readers at a yaml key nothing consults. spec-agent shipped TWO PRs against
+    that message — adding the field, then renaming it — and neither could have
+    had any effect (20261227T031740).
+    """
+
+    def test_affected_repos_says_it_is_derived_and_how(self) -> None:
+        from otaman_core.spec_gate import _missing_field_detail
+
+        detail = _missing_field_detail("affected_repos")
+        assert "DERIVED" in detail
+        assert "Routing" in detail
+        assert "has no effect" in detail, "it must say adding the yaml key does nothing"
+        assert "FIRST TOKEN" in detail, "it must name the positional rule"
+
+    def test_an_ordinary_field_is_left_alone(self) -> None:
+        from otaman_core.spec_gate import _missing_field_detail
+
+        assert _missing_field_detail("title") == "required field 'title' is missing or empty"
+
+    def test_the_lint_finding_carries_the_detail(self) -> None:
+        """The detail must reach the finding a caller renders, not just the helper."""
+        from otaman_core.spec_gate import lint_proposal
+
+        result = lint_proposal(
+            {"title": "t", "outcome": "JTBD-1", "routing": ""},
+            platform_repos=frozenset({"otaman-cli"}),
+        )
+        repos = [f for f in result.findings if f.field == "affected_repos"]
+        assert repos, "expected a missing affected_repos finding"
+        assert "DERIVED" in repos[0].message

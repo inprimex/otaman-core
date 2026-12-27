@@ -199,6 +199,38 @@ def scan_secrets(text: str) -> list[str]:
     return hits
 
 
+#: Fields whose value is DERIVED rather than read, with the derivation named.
+#:
+#: ``affected_repos`` is computed from the Routing section by
+#: :func:`_repos_from_routing` and the mapping value is overwritten
+#: unconditionally, so "required field is missing or empty" pointed a reader at a
+#: yaml key that nothing consults. spec-agent shipped TWO PRs against that message
+#: — adding the field, then correcting its name — and neither could have had any
+#: effect, because the derivation runs after the yaml is read (20261227T031740).
+#: A refusal must name the cause it actually has.
+_DERIVED_FIELD_DETAIL: dict[str, str] = {
+    "affected_repos": (
+        "no repo slug was found in the Routing section, and this field is DERIVED "
+        "from that prose — adding 'affected_repos:' to .openspec.yaml has no effect, "
+        "it is overwritten. The extractor bounds to the FIRST SENTENCE, splits on "
+        "comma/semicolon, and takes the FIRST TOKEN of each clause, keeping it only "
+        "if the whole token is a repo slug. Lead each clause with the slug: "
+        "'otaman-cli (launch.sh.j2); otaman-deploy (tenant-init.sh).' A slug inside "
+        "a parenthetical is discarded on purpose — matching every dash-slug pulled "
+        "prose like 'cli-agent' out of parentheticals and mis-scored 4 of 10 "
+        "proposals, one to 0/100 (cli #253)."
+    ),
+}
+
+
+def _missing_field_detail(field: str) -> str:
+    """The refusal text for an empty required field, naming a derivation if there is one."""
+    detail = _DERIVED_FIELD_DETAIL.get(field)
+    if detail is not None:
+        return f"required field {field!r} is missing or empty: {detail}"
+    return f"required field {field!r} is missing or empty"
+
+
 def lint_proposal(
     proposal: Mapping[str, Any],
     *,
@@ -235,11 +267,7 @@ def lint_proposal(
     # 1. front-matter schema
     for f in required_fields:
         if _is_empty(proposal.get(f)):
-            findings.append(
-                LintFinding(
-                    "missing-field", "error", f"required field {f!r} is missing or empty", f
-                )
-            )
+            findings.append(LintFinding("missing-field", "error", _missing_field_detail(f), f))
 
     # 2. resolvable outcome + citations
     outcome = proposal.get("outcome")
