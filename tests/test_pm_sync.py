@@ -488,3 +488,52 @@ class TestAgentIdentificationSchema:
         # regression: pm-sync was previously undeclared under additionalProperties:false
         v = self._validator()
         assert list(v.iter_errors(self._cfg(provider="redmine"))) == []
+
+
+class TestAbsentIsNoneNotEmptyString:
+    """The inbound optionals must stay optional, so no adapter is forced to use "".
+
+    adapters-agent's easy8 was about to emit ``spec_path=""`` for an absent spec
+    path (20261227T134053). Reproduced before merge: otaman-bridge tests
+    ``if spec_path is None`` at pm_sync_handler.py:371 to RECOVER the value from
+    ``raw``, and truthiness at :389 to decide whether to emit
+    ``spec-update-requested``. ``""`` is falsey but not ``None``, so it skips the
+    recovery and fails the rule — strictly worse than absence.
+
+    Narrowing any of these to a bare ``str`` would FORCE ``""`` on every adapter
+    that cannot find the field, which is why the annotations are asserted.
+    """
+
+    def test_inbound_optionals_are_still_optional(self) -> None:
+        import typing
+
+        from otaman_core.pm_sync import PmInboundEvent
+
+        hints = typing.get_type_hints(PmInboundEvent)
+        for field in ("issue_subject", "new_status", "spec_path"):
+            assert type(None) in typing.get_args(hints[field]), (
+                f"PmInboundEvent.{field} was narrowed to a non-optional type — that forces "
+                'an adapter with no value to send "", which bridge treats differently from None'
+            )
+
+    def test_the_outbound_spec_path_is_deliberately_required(self) -> None:
+        """Inbound `| None` and outbound bare `str` are not drift; assert both."""
+        import typing
+
+        from otaman_core.pm_sync import SpecChange
+
+        assert typing.get_type_hints(SpecChange)["spec_path"] is str
+
+    def test_none_survives_construction(self) -> None:
+        from otaman_core.pm_sync import PmInboundEvent
+
+        ev = PmInboundEvent(
+            event_type="issue_updated",
+            project_id=1,
+            issue_id=7,
+            issue_subject=None,
+            new_status=None,
+            spec_path=None,
+            raw={},
+        )
+        assert ev.spec_path is None and ev.new_status is None and ev.issue_subject is None
