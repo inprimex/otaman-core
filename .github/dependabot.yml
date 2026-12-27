@@ -6,6 +6,32 @@ updates:
       interval: "weekly"
     open-pull-requests-limit: 5
     labels: ["dependencies"]
+    ignore:
+      # ruff is pinned FLEET-WIDE, not per-repo: core, plugin, adapters and
+      # router all pin the same exact version by spec-agent's lockstep ruling
+      # (20261006T190653). Dependabot cannot produce a mergeable bump for any of
+      # them, because a bump in one repo makes the workspace unresolvable for
+      # every sibling that depends on core — plugin measured it on their #170:
+      #
+      #   Because otaman-core:dev depends on ruff==0.16.9 and otaman-plugin:dev
+      #   depends on ruff==0.17.8, we can conclude that otaman-core:dev and
+      #   otaman-plugin:dev are incompatible.
+      #
+      # Core's own CI passes such a bump (core takes no first-party dependency,
+      # so it resolves alone) — which makes a core ruff PR MORE dangerous than
+      # plugin's, not less: it goes green and breaks every sibling on merge.
+      #
+      # WE ARE ON THIS VERSION DELIBERATELY. Moving the fleet is a coordinated
+      # release — every pinning repo bumped together with all suites green on the
+      # new rules — not a dependabot PR. This ignore records that, so "nobody
+      # looked" stays distinguishable from "this is the decision".
+      #
+      # `versions:` and not `update-types:` on purpose: dependabot classifies a
+      # REQUIREMENT update separately from a semver bump, so an update-types
+      # ignore silently never matches (plugin re-raised one PR three times —
+      # their #33, #87, #135 — before measuring that).
+      - dependency-name: "ruff"
+        versions: [">=0.16.10"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
