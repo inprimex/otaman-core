@@ -135,6 +135,46 @@ def _safe_marker_path(rel: str, marker: Path) -> bool:
     return True
 
 
+def is_program_root(directory: Path) -> bool:
+    """True when *directory* is a PROGRAM meta, not merely a folder with a config.
+
+    A ``platform.yaml`` carrying a ``project`` key AND an ``.agents/bus/``
+    beside it. Both halves are load-bearing and neither alone is enough —
+    measured on this fleet (cli-agent's report 20261227T101752):
+
+    ==========================  ============  =========  ===========  =======
+    directory                   platform.yaml  project    .agents/     bus/
+    ==========================  ============  =========  ===========  =======
+    otaman-meta                 yes            True       yes          YES
+    otaman-meta/launcher        yes            True       no           no
+    otaman-deploy               yes            True       yes          no
+    otaman-core                 no             -          yes          no
+    ==========================  ============  =========  ===========  =======
+
+    ``project`` does not discriminate: the self-contained copy ``init`` writes
+    into ``launcher/`` carries it too (otaman-cli generator.py:138,
+    otaman-init-dev-scaffold amendment #1), so that copy is a config without a
+    program.
+
+    ``.agents/`` alone does not discriminate either, which is why this requires
+    ``.agents/bus/``: otaman-deploy has a gitignored ``.agents/audit/`` and
+    otaman-core an ``.agents/status/`` — runtime strays, not buses. A predicate
+    testing only ``.agents/`` answers True for otaman-deploy, which is exactly
+    the "repo that merely ships its own platform.yaml" case it is meant to
+    reject.
+    """
+    platform = directory / "platform.yaml"
+    if not platform.is_file() or not (directory / ".agents" / "bus").is_dir():
+        return False
+    try:
+        import yaml
+
+        data = yaml.safe_load(platform.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - an unparseable config is not a program root
+        return False
+    return bool(isinstance(data, dict) and data.get("project"))
+
+
 def find_maestro_root(
     start: Path | None = None,
 ) -> Path | None:  # legacy: renamed find_otaman_root at 1.0
@@ -240,11 +280,31 @@ def _find_maestro_root_from(origin: Path) -> Path | None:  # legacy: renamed at 
         )
 
     # 3. Walk-up fallback (legacy layout: otaman artifacts in a parent directory)
+    #
+    # A LONE platform.yaml is not a program root. The walk used to stop at the
+    # first one it saw, so from inside the self-contained copy `init` writes to
+    # `launcher/` it returned `launcher/` itself — a config with no bus beside
+    # it (cli-agent, 20261227T101752). The env step above has enforced
+    # "program roots only" since bus-test-isolation 1.2; this is the same rule
+    # applied to the step that actually walks.
+    #
+    # The bare-bus arm stays for the legacy layout this fallback exists for —
+    # artifacts in a parent directory, possibly with no platform.yaml at all.
+    # PREFER a program root, FALL BACK to the legacy match. Walking the whole
+    # chain rather than stopping at the first hit is what lets both contracts
+    # hold: `launcher/` loses to the meta one level up, while a legacy layout
+    # with no program root anywhere still resolves exactly as it did.
+    fallback: Path | None = None
     current = origin
     while current != current.parent:
-        if (current / "platform.yaml").exists() or (current / ".agents").is_dir():
+        if is_program_root(current):
             return current
+        if fallback is None and (
+            (current / "platform.yaml").exists() or (current / ".agents").is_dir()
+        ):
+            fallback = current
         current = current.parent
+    return fallback
 
     return None
 

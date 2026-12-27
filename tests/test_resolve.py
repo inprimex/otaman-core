@@ -897,3 +897,63 @@ class TestReadAgent:
         (tmp_path / ".otaman").write_text("agent: runner-agent\n")
         monkeypatch.chdir(tmp_path)
         assert read_agent() == "runner-agent"
+
+
+class TestProgramRootBeatsALonePlatformYaml:
+    """cli-agent 20261227T101752 — the walk-up stopped at the first config it saw.
+
+    `init` writes a self-contained `platform.yaml` into `launcher/` with no bus
+    beside it, so resolving from inside it returned `launcher/` itself. The walk
+    now PREFERS a program root and falls back to the legacy match, which is what
+    lets `TestWalkUpFallback`'s backward-compatibility contract keep holding.
+    """
+
+    @staticmethod
+    def _program(root):
+        (root / "platform.yaml").write_text("project: demo\n")
+        (root / ".agents" / "bus").mkdir(parents=True)
+
+    def test_a_lone_platform_yaml_loses_to_the_program_root_above_it(self, tmp_path):
+        meta = tmp_path / "prog"
+        meta.mkdir()
+        self._program(meta)
+        launcher = meta / "launcher"
+        launcher.mkdir()
+        (launcher / "platform.yaml").write_text("project: demo\n")  # the copy, no bus
+        assert find_maestro_root(launcher) == meta.resolve()
+
+    def test_the_legacy_fallback_still_resolves_when_no_program_root_exists(self, tmp_path):
+        """TestWalkUpFallback's contract, restated here so the interaction is pinned."""
+        root = tmp_path / "legacy"
+        root.mkdir()
+        (root / "platform.yaml").write_text("project: test\n")
+        repo = root / "repo"
+        repo.mkdir()
+        assert find_maestro_root(repo) == root.resolve()
+
+    def test_is_program_root_requires_the_BUS_not_just_an_agents_dir(self, tmp_path):
+        """otaman-deploy has a gitignored .agents/audit/ and is NOT a program root."""
+        from otaman_core._resolve import is_program_root
+
+        d = tmp_path / "repo-with-stray"
+        (d / ".agents" / "audit").mkdir(parents=True)
+        (d / "platform.yaml").write_text("project: demo\n")
+        assert is_program_root(d) is False
+        (d / ".agents" / "bus").mkdir()
+        assert is_program_root(d) is True
+
+    def test_is_program_root_requires_the_project_key(self, tmp_path):
+        from otaman_core._resolve import is_program_root
+
+        d = tmp_path / "org-level"
+        (d / ".agents" / "bus").mkdir(parents=True)
+        (d / "platform.yaml").write_text("models: {}\n")  # org-level shape, no project
+        assert is_program_root(d) is False
+
+    def test_an_unparseable_platform_yaml_is_not_a_program_root(self, tmp_path):
+        from otaman_core._resolve import is_program_root
+
+        d = tmp_path / "broken"
+        (d / ".agents" / "bus").mkdir(parents=True)
+        (d / "platform.yaml").write_text("project: [unclosed\n")
+        assert is_program_root(d) is False
