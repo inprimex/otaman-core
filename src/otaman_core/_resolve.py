@@ -306,8 +306,6 @@ def _find_maestro_root_from(origin: Path) -> Path | None:  # legacy: renamed at 
         current = current.parent
     return fallback
 
-    return None
-
 
 def resolve_worktree_main(path: Path | None = None) -> Path | None:
     """If ``path`` is inside a git worktree, return the main repo's working tree.
