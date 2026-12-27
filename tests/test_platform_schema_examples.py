@@ -593,3 +593,62 @@ def test_unknown_top_level_key_still_refused_after_ownership() -> None:
     cfg = _minimal_config(top_extra={"nonsense_top_key": {}})
     errors = list(jsonschema.Draft7Validator(schema).iter_errors(cfg))
     assert any("nonsense_top_key" in e.message for e in errors)
+
+
+class TestTheLaxValidatorsBlindSpotIsNamedAndBounded:
+    """`validate_builtin` accepts what the schema rejects — deliberate, and bounded.
+
+    Core ships TWO validators. `main()` tries jsonschema first and falls back to
+    `validate_builtin`, which has no notion of the schema's property list, so
+    `additionalProperties: false` has no equivalent there. A consumer pinning a
+    test to the fallback is validating against a weaker contract than the command
+    a user runs — otaman-plugin's `test_draft_validates` did exactly that for the
+    `otaman scan` generator (plugin #177).
+
+    These assert the divergence EXISTS (so nobody rediscovers it by sabotage) and
+    that it stays UNREACHABLE for real users (so it never becomes a fail-open).
+    """
+
+    _CFG = {
+        "project": "demo",
+        "version": "1.0",
+        "repos": [{"name": "repo-a", "path": "../repo-a", "owner": "agent-a"}],
+    }
+
+    def test_the_two_validators_disagree_on_an_undeclared_key(self) -> None:
+        import yaml as _yaml
+
+        from otaman_core.validate_platform import (
+            SCHEMA_PATH,
+            validate_builtin,
+            validate_with_jsonschema,
+        )
+
+        cfg = {**self._CFG, "totally_undeclared_key": {"anything": 1}}
+        schema = _yaml.safe_load(SCHEMA_PATH.read_text(encoding="utf-8"))
+
+        assert validate_builtin(cfg) == [], (
+            "validate_builtin gained a notion of unknown keys — update its docstring, "
+            "which tells consumers it cannot see them"
+        )
+        strict = validate_with_jsonschema(cfg, schema)
+        assert any("Additional properties are not allowed" in e for e in strict), strict
+
+    def test_the_lax_validator_cannot_be_the_default_by_accident(self) -> None:
+        """Both of main()'s conditions for using the STRICT path must hold.
+
+        If either stops holding, the fallback stops being a testing hazard and
+        starts silently accepting invalid programs.
+        """
+        import importlib.metadata as md
+
+        from otaman_core.validate_platform import SCHEMA_PATH
+
+        requires = md.requires("otaman-core") or []
+        assert any(r.split(";")[0].strip().startswith("jsonschema") for r in requires), (
+            f"jsonschema is no longer a hard dependency of otaman-core: {requires}"
+        )
+        assert SCHEMA_PATH.exists(), (
+            f"{SCHEMA_PATH.name} is not beside the installed package — main() would "
+            "fall back to validate_builtin and accept undeclared keys"
+        )

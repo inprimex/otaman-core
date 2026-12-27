@@ -53,7 +53,34 @@ def validate_with_jsonschema(config: dict[str, Any], schema: dict[str, Any]) -> 
 
 
 def validate_builtin(config: dict[str, Any]) -> list[str]:
-    """Basic structural validation without jsonschema dependency."""
+    """Basic structural validation without jsonschema dependency.
+
+    **IT CANNOT SEE AN UNDECLARED KEY.** This checks required keys and the types
+    of the fields it knows about; it has no notion of the schema's property list,
+    so ``additionalProperties: false`` has no equivalent here::
+
+        undeclared root key, builtin -> no errors
+        undeclared root key, strict  -> (root): Additional properties are not
+                                        allowed ('x' was unexpected)
+
+    DO NOT PIN A TEST TO THIS FUNCTION expecting it to reflect what
+    ``otaman validate`` enforces. :func:`main` tries jsonschema FIRST and only
+    falls back here, so a generator or editor validated against this is validated
+    against a weaker contract than the command a user runs. That is not
+    hypothetical: otaman-plugin's ``test_draft_validates`` pinned the
+    ``otaman scan`` generator here, so the suite could not see an undeclared root
+    key the real validator rejects (plugin #177, found by sabotage after core #189
+    named the class on 20261227).
+
+    The fallback is UNREACHABLE in a correct install, which is why this is a
+    TESTING hazard and not a live fail-open: ``jsonschema>=4`` is a hard
+    dependency in ``pyproject.toml`` and ``schemas/*.yaml`` ship in the wheel, so
+    both of :func:`main`'s conditions hold.
+    ``test_the_lax_validator_cannot_be_the_default_by_accident`` fails if either
+    stops being true — that is the guard that matters, because the day jsonschema
+    becomes optional this stops being a testing hazard and starts silently
+    accepting invalid programs.
+    """
     errors: list[str] = []
 
     if not isinstance(config, dict):
