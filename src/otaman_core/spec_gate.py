@@ -72,7 +72,7 @@ def _subject_from_body(body: str) -> str:
     return match.group(1).strip() if match else ""
 
 
-def _repos_from_routing(routing_text: str) -> list[str]:
+def _repos_from_routing(routing_text: str, known_repos: frozenset[str] | None = None) -> list[str]:
     """Repo slugs named in the Routing section (its ruled content names repos).
 
     The repo LEADS each clause, with prose/parentheticals following
@@ -83,6 +83,19 @@ def _repos_from_routing(routing_text: str) -> list[str]:
     #253: 4 of 10 pending proposals mis-scored, one to 0/100). Order-stable, deduped;
     bounded to the first sentence (repos precede any trailing "who is next" prose).
     """
+    if known_repos:
+        # IDENTITY, not position (spec-agent ruling 20261227T034815). The
+        # positional rule below exists only because a slug SHAPE cannot tell
+        # `otaman-cli` from `cli-agent`; a known-repo SET can, so neither the
+        # first-token rule nor the first-sentence bound is needed. Both were
+        # proxies for identity. Scans the WHOLE section because trailing prose
+        # can no longer contribute a false positive — spec-agent's own Routing
+        # put its second repo in the SECOND sentence, which the bound discarded.
+        found: list[str] = []
+        for token in _REPO_SLUG_RE.findall(routing_text):
+            if token in known_repos and token not in found:
+                found.append(token)
+        return found
     head = re.split(r"\.\s|\n", routing_text, maxsplit=1)[0]
     out: list[str] = []
     for clause in re.split(r"[,;]", head):
@@ -263,6 +276,31 @@ def lint_proposal(
     repos = set(platform_repos)
     outcomes = set(known_outcomes) if known_outcomes is not None else None
     change_ids = set(known_change_ids) if known_change_ids is not None else None
+
+    # 0. second chance at affected_repos, by IDENTITY rather than position.
+    #
+    # The extractor derives this from the Routing prose positionally, because the
+    # shape of a slug cannot tell `otaman-cli` from `cli-agent`. This function
+    # already holds the known-repo set, so it can ask WHAT a token is instead of
+    # WHERE it sits — spec-agent's ruling 20261227T034815.
+    #
+    # Deliberately ADDITIVE and only when the positional pass found nothing: a
+    # score can rise or hold and can never fall, and no SCR can LOSE a slug it is
+    # credited for today. That makes spec-agent's stated veto condition — "if any
+    # SCR loses a slug that IS in platform_repos, stop" — structurally
+    # unsatisfiable from this path rather than merely unobserved.
+    #
+    # It lives here rather than in the extractor because the extractor's callers
+    # do not pass the set: cli hands `platform_repos` to this function and not to
+    # `proposal_from_scr` (otaman-cli spec_gate_surface.py:153 vs :193), so a
+    # fix placed there would need a cli change to take effect, and cli is held by
+    # the proposal-pending gate.
+    if repos and _is_empty(proposal.get("affected_repos")):
+        recovered = _repos_from_routing(
+            str(proposal.get("routing", "") or ""), known_repos=frozenset(repos)
+        )
+        if recovered:
+            proposal = {**proposal, "affected_repos": recovered}
 
     # 1. front-matter schema
     for f in required_fields:

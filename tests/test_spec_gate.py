@@ -435,3 +435,76 @@ class TestAMissingDerivedFieldNamesItsDerivation:
         repos = [f for f in result.findings if f.field == "affected_repos"]
         assert repos, "expected a missing affected_repos finding"
         assert "DERIVED" in repos[0].message
+
+
+class TestAffectedReposByIdentityNotPosition:
+    """spec-agent ruling 20261227T034815 — membership matching, measured first.
+
+    The positional rule (first sentence, first token of each clause) existed
+    only because a slug SHAPE cannot tell `otaman-cli` from `cli-agent`. The
+    known-repo set can, so identity replaces position AND the sentence bound,
+    both of which were proxies for it.
+
+    Corpus measurement run before merge, as the ruling required: 6 SCRs change,
+    every one from `[]` to a real list, and 0 lose a slug.
+    """
+
+    _ROUTING = (
+        "launch.sh.j2 is cli-agent's (otaman-cli). "
+        "tenant-init.sh is deploy-agent's (otaman-deploy). "
+        "The two halves are independent."
+    )
+    _KNOWN = frozenset({"otaman-cli", "otaman-deploy", "otaman-core"})
+
+    def test_the_positional_rule_finds_nothing_in_natural_prose(self) -> None:
+        """The defect, pinned: this is a normal sentence, not a malformed one."""
+        from otaman_core.spec_gate import _repos_from_routing
+
+        assert _repos_from_routing(self._ROUTING) == []
+
+    def test_identity_finds_both_including_past_the_first_sentence(self) -> None:
+        from otaman_core.spec_gate import _repos_from_routing
+
+        got = _repos_from_routing(self._ROUTING, known_repos=self._KNOWN)
+        assert got == ["otaman-cli", "otaman-deploy"], (
+            "the second slug is in the SECOND sentence, which the positional "
+            "bound discarded — dropping the bound is part of the fix"
+        )
+
+    def test_it_still_rejects_a_slug_shaped_non_repo(self) -> None:
+        """cli #253: matching every dash-slug pulled `cli-agent` out of a parenthetical."""
+        from otaman_core.spec_gate import _repos_from_routing
+
+        got = _repos_from_routing(self._ROUTING, known_repos=self._KNOWN)
+        assert "cli-agent" not in got
+        assert "deploy-agent" not in got
+
+    def test_lint_recovers_affected_repos_from_routing(self) -> None:
+        from otaman_core.spec_gate import lint_proposal
+
+        result = lint_proposal(
+            {"title": "t", "outcome": "JTBD-1", "routing": self._ROUTING},
+            platform_repos=self._KNOWN,
+        )
+        assert [f for f in result.findings if f.field == "affected_repos"] == []
+
+    def test_recovery_is_ADDITIVE_so_no_scr_can_lose_a_slug(self) -> None:
+        """The ruling's veto condition, made structurally unsatisfiable.
+
+        Recovery runs only when the positional pass found nothing, so a slug
+        credited today is never withdrawn and a score can rise or hold, never
+        fall.
+        """
+        from otaman_core.spec_gate import lint_proposal
+
+        positional = "otaman-core (the kernel half). Nothing else."
+        result = lint_proposal(
+            {
+                "title": "t",
+                "outcome": "JTBD-1",
+                "routing": positional,
+                "affected_repos": ["otaman-core"],
+            },
+            platform_repos=frozenset({"otaman-core", "otaman-cli"}),
+        )
+        assert [f for f in result.findings if f.field == "affected_repos"] == []
