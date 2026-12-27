@@ -64,12 +64,28 @@ SUPPORTED_HARNESSES: tuple[str, ...] = ("claude-code",)
 #:     harness_credentials:
 #:       - ANTHROPIC_API_KEY
 #:
-#: On a missing import, a consumer SHALL REFUSE rather than degrade the
+#: On a missing import, a consumer SHALL REFUSE THE SPAWN rather than degrade the
 #: credential feature off (ruled for 5.1, 20261226T232455): a missing constant
 #: means the two sides of the seam are not the same build, which is a strictly
 #: worse condition than the unresolvable credential 4b.3 already requires a
 #: refusal for, and a silent degrade is indistinguishable from a program that
 #: declared nothing — a legitimate state.
+#:
+#: REFUSING A SPAWN IS NOT FAILING AN IMPORT (amended 20261227, runner-agent's
+#: measurement).  The original ruling said "refuse" and a consumer read it as a
+#: module-level import, which made `otaman_runner.spawner` unimportable against
+#: installed core 0.5.26 — taking down the whole daemon, so no /spawn, no
+#: /sessions, no /status, and no surface left to report why.  All three reasons
+#: above are arguments about the SPAWN; none of them requires import-time
+#: binding, and D4 ("absence is reported, never silent") argues against it — a
+#: dead daemon is the most silent absence there is, and is indistinguishable
+#: from a crashed host or a bad unit file.
+#:
+#: So: bind this DEFERRED, at the call site that needs it, and surface a missing
+#: import as a NAMED refusal of that call.  The daemon starts, every affected
+#: operation refuses loudly with this constant's name, and the condition stays
+#: visible to a poll.  That satisfies the three reasons strictly better than
+#: import-time failure does.
 OTAMAN_HARNESS_CREDENTIALS_KEY: str = "harness_credentials"
 
 
