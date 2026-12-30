@@ -107,11 +107,68 @@ def _has_explicit_maestro_root(marker_path: Path) -> bool:
     return any(line.strip().startswith("maestro_root:") for line in text.splitlines())
 
 
+#: File in ``~/.otaman/`` listing the folders outside home that may hold a program.
+ALLOWED_ROOTS_FILE = "allowed-roots"
+
+
+def _allowed_roots(home: Path) -> list[Path]:
+    """Folders outside *home* the user has allowed programs to live in.
+
+    Read from ``~/.otaman/allowed-roots``: one absolute folder per line, blank
+    lines and ``#`` comments ignored, ``~/`` expanded. No file means no extra
+    folders, so the home-only rule is unchanged unless the user opts in.
+
+    The list is deliberately not readable from anywhere a repository controls
+    (marker, ``platform.yaml``, environment): a cloned repo must not be able to
+    approve its own location. An entry that would cover a whole drive or the
+    home directory itself is refused, because it would switch the check off.
+    """
+    path = home / ".otaman" / ALLOWED_ROOTS_FILE
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return []
+    # Windows PowerShell 5.1 writes UTF-16 for `>` and a UTF-8 BOM for utf8.
+    encoding = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+    try:
+        text = raw.decode(encoding)
+    except UnicodeDecodeError:
+        _warn_once(
+            f"allowed-roots:{path}",
+            f"{path} is not readable text; no folder outside $HOME is allowed",
+            UserWarning,
+        )
+        return []
+
+    roots: list[Path] = []
+    resolved_home = home.resolve()
+    for line in text.splitlines():
+        entry = line.strip().strip("\"'")
+        if not entry or entry.startswith("#"):
+            continue
+        folder = home / entry[2:] if entry.startswith(("~/", "~\\")) else Path(entry)
+        if not folder.is_absolute():
+            reason = "is not an absolute path"
+        else:
+            folder = folder.resolve()
+            if folder != folder.parent and not resolved_home.is_relative_to(folder):
+                roots.append(folder)
+                continue
+            reason = "is too broad (a whole drive, or a parent of $HOME)"
+        _warn_once(
+            f"allowed-roots:{path}:{entry}",
+            f"{path}: entry {entry!r} {reason}; ignored",
+            UserWarning,
+        )
+    return roots
+
+
 def _safe_marker_path(rel: str, marker: Path) -> bool:
     """Return False and warn if *rel* from *marker* is unsafe.
 
     Rejects paths with more than 3 ``..`` components (traversal bound) or that
-    resolve to a location outside the user's home directory.
+    resolve to a location outside both the user's home directory and the folders
+    listed in ``~/.otaman/allowed-roots`` (see :func:`_allowed_roots`).
     """
     dotdot_count = sum(1 for p in Path(rel).parts if p == "..")
     if dotdot_count > 3:
@@ -123,16 +180,17 @@ def _safe_marker_path(rel: str, marker: Path) -> bool:
         return False
     candidate = (marker.parent / rel).resolve()
     home = Path.home()
-    try:
-        candidate.relative_to(home)
-    except ValueError:
-        _warn_once(
-            f"outside-home:{marker}:{rel}",
-            f"Marker at {marker} resolves outside $HOME ({home}): {candidate}; rejected for security",  # noqa: E501
-            UserWarning,
-        )
-        return False
-    return True
+    if candidate.is_relative_to(home):
+        return True
+    if any(candidate.is_relative_to(root) for root in _allowed_roots(home)):
+        return True
+    _warn_once(
+        f"outside-home:{marker}:{rel}",
+        f"Marker at {marker} resolves outside $HOME ({home}): {candidate}; rejected for security. "
+        f"To allow it, add the program's folder to {home / '.otaman' / ALLOWED_ROOTS_FILE}",
+        UserWarning,
+    )
+    return False
 
 
 def is_program_root(directory: Path) -> bool:
