@@ -766,6 +766,85 @@ class TestPathTraversalBound:
         assert find_maestro_root(repo) == maestro.resolve()
 
 
+class TestAllowedRoots:
+    """``~/.otaman/allowed-roots`` lets a program live outside $HOME."""
+
+    @pytest.fixture
+    def layout(self, tmp_path, monkeypatch):
+        """A narrow home, and a program with its repo in a folder beside it."""
+        home = tmp_path / "home"
+        (home / ".otaman").mkdir(parents=True)
+        monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
+        for name in ("prog", "prog-other"):
+            (tmp_path / "work" / name / "repo").mkdir(parents=True)
+            meta = tmp_path / "work" / name / "meta"
+            meta.mkdir()
+            (meta / "platform.yaml").write_text("project: test\n")
+            (tmp_path / "work" / name / "repo" / ".otaman").write_text("../meta\n")
+        return home, tmp_path / "work"
+
+    @staticmethod
+    def _find(repo):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            found = find_maestro_root(repo)
+        return found, [str(w.message) for w in caught]
+
+    def test_listed_folder_is_accepted(self, layout):
+        home, work = layout
+        (home / ".otaman" / "allowed-roots").write_text(f"# mine\n\n{work / 'prog'}\n")
+        found, messages = self._find(work / "prog" / "repo")
+        assert found == (work / "prog" / "meta").resolve()
+        assert messages == []
+
+    def test_only_the_listed_folder_is_accepted(self, layout):
+        """A neighbour stays closed, also one whose name starts the same."""
+        home, work = layout
+        (home / ".otaman" / "allowed-roots").write_text(f"{work / 'prog'}\n")
+        assert self._find(work / "prog-other" / "repo")[0] is None
+
+    def test_no_file_keeps_the_home_rule_and_names_the_file(self, layout):
+        _home, work = layout
+        found, messages = self._find(work / "prog" / "repo")
+        assert found is None
+        assert any("allowed-roots" in m for m in messages)
+
+    def test_repo_marker_cannot_leave_a_listed_folder(self, layout):
+        """Listing one program does not let its repos point at another."""
+        home, work = layout
+        (home / ".otaman" / "allowed-roots").write_text(f"{work / 'prog'}\n")
+        (work / "prog" / "repo" / ".otaman").write_text("../../prog-other/meta\n")
+        assert self._find(work / "prog" / "repo")[0] is None
+
+    def test_dotdot_limit_still_applies(self, layout):
+        home, work = layout
+        (home / ".otaman" / "allowed-roots").write_text(f"{work / 'prog'}\n")
+        deep = work / "prog" / "a" / "b" / "c"
+        deep.mkdir(parents=True)
+        (deep / ".otaman").write_text("../../../../prog/meta\n")
+        assert self._find(deep)[0] is None
+
+    def test_too_broad_or_relative_entries_are_ignored(self, layout):
+        home, work = layout
+        for entry in (work.anchor, str(home.parent), str(home), "work/prog"):
+            (home / ".otaman" / "allowed-roots").write_text(f"{entry}\n")
+            found, messages = self._find(work / "prog" / "repo")
+            assert found is None, entry
+            assert any(entry in m or repr(entry) in m for m in messages), entry
+
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16"])
+    def test_encodings_powershell_writes(self, layout, encoding):
+        home, work = layout
+        text = f'"{work / "prog"}"\r\n'
+        (home / ".otaman" / "allowed-roots").write_bytes(text.encode(encoding))
+        assert self._find(work / "prog" / "repo")[0] == (work / "prog" / "meta").resolve()
+
+    def test_unreadable_file_allows_nothing(self, layout):
+        home, work = layout
+        (home / ".otaman" / "allowed-roots").write_bytes(b"\x81\xfe\x00\xff")
+        assert self._find(work / "prog" / "repo")[0] is None
+
+
 # ---------------------------------------------------------------------------
 # Sunset behavior matrix — added for finish-maestro-to-otaman-migration
 # ---------------------------------------------------------------------------
