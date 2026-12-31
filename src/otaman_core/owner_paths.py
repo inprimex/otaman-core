@@ -11,6 +11,13 @@ on ``platform.yaml repos[]`` entries::
           "apps/web/**":     web-agent
           "apps/api/**":     api-agent
           "packages/shared/**": shared-agent
+        shared-paths:              # any agent of this repo may change these
+          - pnpm-lock.yaml
+
+``path-ownership-enforcement`` turns the map from routing into enforcement:
+:func:`may_write` answers "may this agent write this path" and
+:func:`zone_owner_for_folder` answers "whose zone does a session started here
+work in". ``shared-paths`` affects writing only, never routing.
 
 This module defines the typed representation (:class:`RepoConfig`,
 :class:`PlatformConfig`) and the resolution algorithm
@@ -31,10 +38,15 @@ the ONE matcher every "who owns this path" surface consumes:
 
 from __future__ import annotations
 
+import posixpath
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+#: Repo-relative path of the copy of a repo's zone map that CI reads. It always
+#: belongs to the repo ``owner``, whatever the patterns say.
+ZONE_MAP_PATH = ".github/otaman-zones.yaml"
 
 # ---------------------------------------------------------------------------
 # Dataclasses
@@ -54,6 +66,8 @@ class RepoConfig:
     owner: str
     owner_paths: dict[str, str] = field(default_factory=dict)
     path: str = ""  # repos[].path — the on-disk location relative to platform.yaml's dir
+    #: ``shared-paths``: patterns any agent of the repo may write.
+    shared_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -151,10 +165,33 @@ def parse_platform_config(data: dict[str, Any]) -> PlatformConfig:
                     )
                 owner_paths[pattern] = agent
 
+        shared_raw = r.get("shared-paths")
+        if shared_raw is None:
+            shared_raw = r.get("shared_paths")
+        if shared_raw is None:
+            shared_raw = []
+        if not isinstance(shared_raw, list):
+            raise OwnerPathsError(
+                f"repos[{i}] {name!r}: 'shared-paths' must be a list, got "
+                f"{type(shared_raw).__name__}"
+            )
+        if not all(isinstance(pattern, str) and pattern for pattern in shared_raw):
+            raise OwnerPathsError(
+                f"repos[{i}] {name!r}: shared-paths entries must be non-empty strings"
+            )
+
         path_raw = r.get("path")
         path = path_raw if isinstance(path_raw, str) else ""
 
-        repos.append(RepoConfig(name=name, owner=owner, owner_paths=owner_paths, path=path))
+        repos.append(
+            RepoConfig(
+                name=name,
+                owner=owner,
+                owner_paths=owner_paths,
+                path=path,
+                shared_paths=tuple(shared_raw),
+            )
+        )
 
     return PlatformConfig(repos=repos)
 
@@ -274,6 +311,142 @@ def resolve_owner_for_path(
     return (best[1] if best else repo.owner).strip()
 
 
+def _has_own_folder(pattern: str) -> bool:
+    """Whether *pattern* names a folder a session could be started in.
+
+    ``**/*.sql`` or ``*.md`` own files but name no folder.
+    """
+    pat = pattern.strip("/").replace("\\", "/")
+    if not any(ch in pat for ch in "*?"):
+        return True
+    return any(not any(ch in seg for ch in "*?") for seg in pat.split("/")[:-1])
+
+
+#: A file name no real pattern spells, standing for "a file directly in it".
+_ANY_FILE = "\x01"
+
+
+def zone_owner_for_folder(repo: RepoConfig, folder: str) -> str:
+    """The agent a session started in *folder* of *repo* acts as.
+
+    *folder* is repo-relative (``""`` or ``"."`` is the repo root). A folder is
+    inside a zone when a file directly in it would be, so ``apps/web`` belongs
+    to ``apps/web/**`` — which does not own the NAME ``apps/web``
+    (:func:`path_matches` is unchanged). A pattern with no folder of its own is
+    never a place to start a session. Anywhere else: the repo ``owner``.
+    """
+    rel = folder.replace("\\", "/").strip("/")
+    probe = _ANY_FILE if rel in ("", ".") else f"{rel}/{_ANY_FILE}"
+    best: tuple[int, str] | None = None
+    for pattern, agent in repo.owner_paths.items():
+        if _has_own_folder(pattern) and path_matches(probe, pattern):
+            if best is None or len(pattern) > best[0]:
+                best = (len(pattern), agent)
+    return (best[1] if best else repo.owner).strip()
+
+
+def repo_agents(repo: RepoConfig) -> set[str]:
+    """The agents of *repo*: its owner and every zone owner."""
+    return {repo.owner, *repo.owner_paths.values()}
+
+
+@dataclass(frozen=True)
+class WriteDecision:
+    """The answer of :func:`may_write`, with what a refusal needs to say."""
+
+    allowed: bool
+    path: str  # normalized, repo-relative
+    owner: str  # who owns the path by the map ("" when outside the repo)
+    shared: bool = False
+
+
+def may_write(repo: RepoConfig, path: str, agent: str | None) -> WriteDecision:
+    """May *agent* write *path* (repo-relative) in *repo*?
+
+    The one rule the write guard and the pull-request check share:
+
+    - the owner of the path by :func:`resolve_owner_for_path` may write it;
+    - in a partitioned repo, a path in ``shared-paths`` may be written by any
+      agent of the repo (shared wins over a zone, whatever the pattern length);
+    - :data:`ZONE_MAP_PATH` belongs to the repo owner regardless of patterns.
+
+    A repo without ``owner-paths`` belongs to its ``owner``, as before. ``..``
+    is collapsed before matching, so ``apps/web/../api/x`` is judged as
+    ``apps/api/x``; a path that leaves the repo is refused.
+    """
+    norm = posixpath.normpath(path.replace("\\", "/").lstrip("/"))
+    if norm == ".":
+        norm = ""
+    if norm == ".." or norm.startswith("../"):
+        return WriteDecision(False, norm, "")
+
+    is_map = norm.casefold() == ZONE_MAP_PATH.casefold()
+    owner = repo.owner.strip()
+    if not is_map:
+        owner = resolve_owner_for_path(PlatformConfig(repos=[repo]), repo.name, norm)
+    shared = (
+        not is_map
+        and bool(repo.owner_paths)
+        and any(path_matches(norm, pattern) for pattern in repo.shared_paths)
+    )
+    allowed = bool(agent) and (agent == owner or (shared and agent in repo_agents(repo)))
+    return WriteDecision(allowed, norm, owner, shared)
+
+
+def _enclosing_repo(
+    platform: PlatformConfig,
+    target: Path,
+    project_root: Path,
+) -> tuple[RepoConfig, str] | None:
+    """``(repo, repo-relative path)`` for the first repo whose on-disk ``path``
+    encloses the absolute *target*, or ``None``."""
+    for repo in platform.repos:
+        if not repo.path:
+            continue
+        repo_abs = (project_root / repo.path).resolve()
+        if target == repo_abs:
+            return repo, ""
+        try:
+            return repo, target.relative_to(repo_abs).as_posix()
+        except ValueError:
+            continue  # target not inside this repo
+    return None
+
+
+def locate_in_repos(
+    platform: PlatformConfig,
+    path: Path,
+    project_root: Path,
+) -> tuple[RepoConfig, str] | None:
+    """Which declared repo *path* belongs to, and where inside it.
+
+    In a linked git worktree of a PARTITIONED repo the answer is the path inside
+    the worktree, applied to that repo — also when the worktree sits inside the
+    repo folder. For other repos: the enclosing repo, else (a worktree sibling)
+    the repo of the worktree's main tree.
+    """
+    from otaman_core._resolve import resolve_worktree_main, worktree_equivalent
+
+    target = path.resolve()
+    mapped = worktree_equivalent(target)
+    if mapped is not None:
+        equivalent, top = mapped
+        declared = any(r.path and (project_root / r.path).resolve() == top for r in platform.repos)
+        hit = _enclosing_repo(platform, equivalent, project_root)
+        if hit is not None and hit[0].owner_paths and not declared:
+            return hit
+
+    hit = _enclosing_repo(platform, target, project_root)
+    if hit is not None:
+        return hit
+    # Direct miss: a linked worktree git does not vouch for both ways. Resolve
+    # via the main working tree, as the repo root.
+    main = resolve_worktree_main(path)
+    if main is not None:
+        return _enclosing_repo(platform, main.resolve(), project_root)
+    return None
+
+
 def resolve_owner_for_cwd(
     platform: PlatformConfig,
     cwd: Path,
@@ -282,9 +455,9 @@ def resolve_owner_for_cwd(
     """Map a filesystem ``cwd`` to its owning agent via the platform ownership map.
 
     Finds the ``repos[]`` entry whose ``path`` (resolved relative to
-    ``project_root`` — the directory containing platform.yaml) encloses ``cwd``,
-    then resolves the owner for ``cwd``'s path within that repo via
-    :func:`resolve_owner_for_path` (glob overrides + catch-all ``owner``).
+    ``project_root`` — the directory containing platform.yaml) encloses ``cwd``
+    and returns the zone owner of that folder
+    (:func:`zone_owner_for_folder`; the catch-all ``owner`` outside every zone).
     Returns ``None`` when no repo encloses ``cwd`` (caller decides). Repos with
     no ``path`` are skipped.
 
@@ -292,44 +465,11 @@ def resolve_owner_for_cwd(
     ``path`` — it is a sibling directory — so a session inside one matches no
     repo directly. Rather than return ``None`` (which lets the caller fall
     through to a possibly-stale ``OTAMAN_AGENT``, the very case cwd-ownership is
-    authoritative to prevent), the direct miss retries from the worktree's MAIN
-    working tree, so a worktree session is owned by its repo just like a session
-    in the main checkout.
+    authoritative to prevent), it is resolved through the worktree's MAIN
+    working tree (:func:`locate_in_repos`).
     """
-    target = cwd.resolve()
-    owner = _owner_for_target(platform, target, project_root)
-    if owner is not None:
-        return owner
-    # Direct miss: cwd may be inside a linked worktree (a sibling dir). Resolve
-    # via the worktree's main working tree.
-    from otaman_core._resolve import resolve_worktree_main
-
-    main = resolve_worktree_main(cwd)
-    if main is not None:
-        return _owner_for_target(platform, main.resolve(), project_root)
-    return None
-
-
-def _owner_for_target(
-    platform: PlatformConfig,
-    target: Path,
-    project_root: Path,
-) -> str | None:
-    """The owning agent for an absolute *target* path, or ``None`` if no repo
-    on-disk ``path`` encloses it. The direct half of :func:`resolve_owner_for_cwd`."""
-    for repo in platform.repos:
-        if not repo.path:
-            continue
-        repo_abs = (project_root / repo.path).resolve()
-        if target == repo_abs:
-            rel = "."
-        else:
-            try:
-                rel = target.relative_to(repo_abs).as_posix()
-            except ValueError:
-                continue  # target not inside this repo
-        return resolve_owner_for_path(platform, repo.name, rel)
-    return None
+    hit = locate_in_repos(platform, cwd, project_root)
+    return zone_owner_for_folder(*hit) if hit is not None else None
 
 
 def resolve_owners_for_paths(
@@ -367,6 +507,8 @@ def validate_owner_paths(
     Reports:
       - ERROR for any agent referenced in owner_paths that isn't in
         ``known_agents``.
+      - WARNING for ``shared-paths`` on a repo without ``owner-paths``
+        (it has no effect there).
       - WARNING for overlapping globs of equal specificity (same length).
         Phase 1 tie-break is "first declared wins", but operators should
         know the overlap exists.
@@ -378,6 +520,14 @@ def validate_owner_paths(
     issues: list[OwnerPathsIssue] = []
     for repo in platform.repos:
         if not repo.owner_paths:
+            if repo.shared_paths:
+                issues.append(
+                    OwnerPathsIssue(
+                        severity="warning",
+                        repo=repo.name,
+                        message="shared-paths has no effect without owner-paths",
+                    )
+                )
             continue
 
         # Unknown-agent check
@@ -418,14 +568,21 @@ def validate_owner_paths(
 
 
 __all__ = [
+    "ZONE_MAP_PATH",
     "OwnerPathsError",
     "OwnerPathsIssue",
     "PlatformConfig",
     "RepoConfig",
+    "WriteDecision",
     "load_platform_config",
+    "locate_in_repos",
+    "may_write",
     "parse_platform_config",
     "path_matches",
+    "repo_agents",
+    "resolve_owner_for_cwd",
     "resolve_owner_for_path",
     "resolve_owners_for_paths",
     "validate_owner_paths",
+    "zone_owner_for_folder",
 ]

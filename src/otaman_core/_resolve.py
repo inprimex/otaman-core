@@ -433,6 +433,61 @@ def resolve_worktree_main(path: Path | None = None) -> Path | None:
     return None
 
 
+def worktree_equivalent(path: Path) -> tuple[Path, Path] | None:
+    """``(same place in the main working tree, worktree top)`` for a path in a
+    linked worktree, else ``None``.
+
+    Stricter than :func:`resolve_worktree_main`: git's record in the main repo
+    (``.git/worktrees/<name>/gitdir``) must point back at this worktree. A
+    hand-written ``.git`` file in a subfolder would otherwise move that folder
+    to the repo root, and with it to the repo owner's identity.
+    """
+    main = resolve_worktree_main(path)
+    if main is None:
+        return None
+    origin = path.resolve()
+    top = next((p for p in (origin, *origin.parents) if (p / ".git").is_file()), None)
+    if top is None:
+        return None
+    try:
+        text = (top / ".git").read_text(encoding="utf-8").strip()
+        gitdir = (top / text.removeprefix("gitdir:").strip()).resolve()
+        back = (gitdir / "gitdir").read_text(encoding="utf-8").strip()
+        if (gitdir / back).resolve() != (top / ".git").resolve():
+            return None
+    except (OSError, ValueError):
+        return None
+    return main / origin.relative_to(top), top
+
+
+def find_map_roots(folder: Path) -> list[Path]:
+    """Folders that may hold the program map for *folder*, outermost first.
+
+    For enforcement lookups: from markers and program roots on the way up, and
+    never from ``OTAMAN_ROOT`` — the environment does not decide who may write
+    (F013). Outermost first, so a marker planted deeper in a tree cannot
+    replace the map the tree's root points at.
+    """
+    origin = folder.resolve()
+    found: list[Path] = []
+    for current in reversed((origin, *origin.parents)):
+        marker = current / ".otaman"
+        if not marker.is_file():
+            marker = current / ".maestro"  # legacy: .maestro fallback removed at 1.0
+        if marker.is_file():
+            try:
+                fields = parse_marker_fields(marker)
+            except (OSError, ValueError):
+                fields = {}
+            rel = fields.get("otaman_root") or fields.get("maestro_root")  # legacy field
+            if rel and _safe_marker_path(rel, marker):
+                found.append((current / rel).resolve())
+        if is_program_root(current):
+            found.append(current)
+    roots = [r for r in dict.fromkeys(found) if (r / "platform.yaml").is_file()]
+    return [r for r in roots if _enforce_test_sentinel(r) is not None]
+
+
 def parse_marker_fields(marker_path: Path) -> dict[str, str]:
     """Parse a ``.otaman`` marker file into a dict of fields.
 

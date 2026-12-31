@@ -52,6 +52,15 @@ properties:
             monorepo-path-ownership: map gitignore-style glob → agent name. Paths
             matching the glob route to the named agent; unmatched paths fall back
             to the repo's catch-all owner:. See otaman_core.owner_paths.
+        shared-paths:
+          type: array
+          items:
+            type: string
+            minLength: 1
+          description: >
+            path-ownership-enforcement: patterns (same matcher as owner-paths)
+            that any agent of a partitioned repo may write — its owner and every
+            owner-paths agent. Shared wins over a zone. Routing ignores it.
         remote:
           type: string
           description: "Git remote URL for cloning (e.g., git@github.com:org/repo.git)"

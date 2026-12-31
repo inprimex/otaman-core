@@ -35,6 +35,13 @@ bound to which repo/worktree a session actually launched into, at the
 Claude Code harness/session-launch level — out of scope for this module,
 flagged as a follow-on.
 
+**Partitioned repos** (``path-ownership-enforcement``). In a repo that declares
+``owner-paths`` several agents share one tree and one root marker, so the marker
+cannot name them. There the ownership map does: a session acts as the owner of
+the zone its START folder is in (:func:`~otaman_core.owner_paths.zone_owner_for_folder`).
+``platform.yaml`` is a file under the structural commit guard, not process state,
+so this stays within the rule above.
+
 Every enforcement resolution is appended to a JSONL audit log at
 ``<otaman-root>/.agents/audit/identity-resolutions.jsonl`` so spoofing
 attempts are at least detectable after the fact, even where not prevented.
@@ -49,8 +56,20 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from otaman_core._resolve import find_maestro_root, read_agent
-from otaman_core.owner_paths import load_platform_config, resolve_owner_for_cwd
+from otaman_core._resolve import (
+    find_maestro_root,
+    find_map_roots,
+    read_agent,
+    worktree_equivalent,
+)
+from otaman_core.owner_paths import (
+    OwnerPathsError,
+    RepoConfig,
+    load_platform_config,
+    locate_in_repos,
+    resolve_owner_for_cwd,
+    zone_owner_for_folder,
+)
 
 _AUDIT_LOG_RELATIVE_PATH = Path(".agents") / "audit" / "identity-resolutions.jsonl"
 
@@ -60,36 +79,122 @@ class EnforcementIdentity:
     """Result of an enforcement-grade identity resolution."""
 
     agent: str | None  # resolved agent name, or None if unresolved
-    source: str  # "dotoman-marker" | "unresolved"
+    #: "dotoman-marker" | "unresolved" | "owner-paths:start-folder" |
+    #: "owner-paths:cwd" (start folder unknown) | "dotoman-marker:map-unreadable"
+    #: | "unresolved:map-unreadable"
+    source: str
     cwd: str  # the directory the resolution was performed from
+    start_folder: str | None = None  # the session's start folder, when given
 
 
-def resolve_enforcement_identity(cwd: Path | None = None) -> EnforcementIdentity:
+@dataclass(frozen=True)
+class ZoneLocation:
+    """A path inside a partitioned repo."""
+
+    root: Path  # the program root whose platform.yaml declares the repo
+    repo: RepoConfig
+    path: str  # repo-relative POSIX path; "" is the repo root
+
+
+def locate_zone(path: Path, *, project_root: Path | None = None) -> ZoneLocation | None:
+    """Where *path* (folder or file, existing or not) sits in a partitioned repo.
+
+    ``None`` when no repo with ``owner-paths`` encloses it. Worktrees resolve to
+    the path inside the worktree. Without ``project_root`` the map is found
+    through markers, never through the environment
+    (:func:`~otaman_core._resolve.find_map_roots`).
+
+    Raises :class:`~otaman_core.owner_paths.OwnerPathsError` when no answer was
+    found and a ``platform.yaml`` on the way could not be read — "cannot tell"
+    is not "not partitioned".
+
+    For a write guard: ``may_write(zone.repo, zone.path, agent)``.
+    """
+    target = path.resolve()
+    if project_root is not None:
+        roots = [project_root.resolve()]
+    else:
+        mapped = worktree_equivalent(target)
+        roots = find_map_roots(mapped[0]) if mapped else []
+        roots = roots or find_map_roots(target)
+
+    unreadable: str | None = None
+    for root in roots:
+        config = root / "platform.yaml"
+        try:
+            platform = load_platform_config(config)
+        except ValueError as exc:  # OwnerPathsError, or a file that is not UTF-8
+            unreadable = f"{config}: {exc}"
+            continue
+        if platform is None:
+            if config.is_file():
+                unreadable = f"{config} could not be read"
+            continue
+        hit = locate_in_repos(platform, target, root)
+        if hit is not None:
+            repo, rel = hit
+            return ZoneLocation(root, repo, rel) if repo.owner_paths else None
+    if unreadable:
+        raise OwnerPathsError(unreadable)
+    return None
+
+
+def resolve_enforcement_identity(
+    cwd: Path | None = None,
+    *,
+    start_folder: Path | None = None,
+) -> EnforcementIdentity:
     """Resolve agent identity for an ownership-enforcement decision.
 
-    See the module docstring for what is and is not trusted here. Always
-    appends the resolution outcome to the audit trail before returning,
+    ``start_folder`` is the folder the session started in, when the caller knows
+    it. In a partitioned repo it decides, so a session that moves to another
+    zone stays who it was; where it is unknown, ``cwd`` is used and the source
+    says so. Outside partitioned repos the ``.otaman`` marker decides, as
+    before. See the module docstring for what is and is not trusted here.
+    Always appends the resolution outcome to the audit trail before returning,
     regardless of whether an identity was found.
     """
     resolved_cwd = (cwd or Path.cwd()).resolve()
-    agent = read_agent(resolved_cwd)
+    start = start_folder.resolve() if start_folder is not None else None
+    decides = start or resolved_cwd
+
+    zone: ZoneLocation | None = None
+    unreadable = False
+    try:
+        zone = locate_zone(decides)
+        # A session started elsewhere that moved INTO a partitioned repo keeps
+        # the identity of where it started.
+        moved_in = start is not None and zone is None and locate_zone(resolved_cwd) is not None
+    except OwnerPathsError:
+        unreadable, moved_in = True, False
+
+    if zone is not None:
+        agent: str | None = zone_owner_for_folder(zone.repo, zone.path)
+        source = "owner-paths:start-folder" if start is not None else "owner-paths:cwd"
+    else:
+        agent = read_agent(start if moved_in and start is not None else resolved_cwd)
+        source = "dotoman-marker" if agent else "unresolved"
+        if unreadable:
+            source = f"{source}:map-unreadable"
+
     result = EnforcementIdentity(
         agent=agent,
-        source="dotoman-marker" if agent else "unresolved",
+        source=source,
         cwd=str(resolved_cwd),
+        start_folder=str(start) if start is not None else None,
     )
-    _append_audit_entry(result)
+    _append_audit_entry(result, zone.root if zone is not None else None)
     return result
 
 
-def _append_audit_entry(result: EnforcementIdentity) -> None:
+def _append_audit_entry(result: EnforcementIdentity, root: Path | None = None) -> None:
     """Best-effort append to the identity-resolution audit log.
 
     Failures to write the audit log (read-only filesystem, no otaman root
     found, etc.) must never block the caller's enforcement decision — this
     is a detective control, not a preventive one.
     """
-    root = find_maestro_root(Path(result.cwd))
+    root = root or find_maestro_root(Path(result.cwd))
     if root is None:
         return
     audit_path = root / _AUDIT_LOG_RELATIVE_PATH
@@ -101,10 +206,24 @@ def _append_audit_entry(result: EnforcementIdentity) -> None:
             "source": result.source,
             "cwd": result.cwd,
         }
+        if result.start_folder is not None:
+            entry["start_folder"] = result.start_folder
         with open(audit_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
     except OSError:
         pass
+
+
+def _is_partitioned(folder: Path, project_root: Path | None) -> bool:
+    try:
+        if locate_zone(folder, project_root=project_root) is not None:
+            return True
+        if project_root is None:
+            root = find_maestro_root(folder)
+            return root is not None and locate_zone(folder, project_root=root) is not None
+    except OwnerPathsError:
+        return False  # the caller's own map load reports it
+    return False
 
 
 def resolve_agent_identity(
@@ -112,6 +231,7 @@ def resolve_agent_identity(
     env: Mapping[str, str] | None = None,
     *,
     project_root: Path | None = None,
+    start_folder: Path | None = None,
 ) -> str | None:
     """Resolve the acting agent's DISPLAY / session identity (team-mode B1).
 
@@ -133,10 +253,29 @@ def resolve_agent_identity(
 
     ``env`` defaults to ``os.environ``; inject a mapping for tests. ``project_root``
     (the directory containing platform.yaml) is auto-discovered from ``cwd`` when
-    omitted. This is distinct from :func:`resolve_enforcement_identity`, which is
-    marker-only and audited for ownership-ENFORCEMENT decisions.
+    omitted.
+
+    ``start_folder`` is the folder the session started in. When it or ``cwd`` is
+    in a partitioned repo, the start folder is resolved instead of ``cwd``, so
+    changing folder does not change who is acting.
+
+    This is distinct from :func:`resolve_enforcement_identity`, which never
+    reads the environment and is audited for ownership-ENFORCEMENT decisions.
     """
     resolved_cwd = (cwd or Path.cwd()).resolve()
+    if start_folder is not None:
+        start = start_folder.resolve()
+        if _is_partitioned(start, project_root) or _is_partitioned(resolved_cwd, project_root):
+            resolved_cwd = start
+
+    # In a partitioned repo the marker-found map comes first, as for enforcement.
+    try:
+        zone = locate_zone(resolved_cwd, project_root=project_root)
+    except OwnerPathsError:
+        zone = None  # the load below reports it, as before
+    if zone is not None:
+        return zone_owner_for_folder(zone.repo, zone.path)
+
     root = project_root or find_maestro_root(resolved_cwd)
 
     cwd_owner: str | None = None
