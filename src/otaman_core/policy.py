@@ -361,6 +361,11 @@ GIT_STANDARD_RULES: dict[str, Any] = {
     # non-narrow-only rules (profile/config; nearest-wins):
     "agent_self_merge_on_owned_repo": True,
     "branch_owner_convention": "<type>/<owner>/<topic>",
+    # change trail (merged-change-trail 1.3): off | warn | block — whether a
+    # change to shipped code must carry a `Change:` or `Small-fix:` line. Read
+    # by otaman_core.change_trail.resolve_change_trail_mode. A profile, not a
+    # narrow-only restriction; shipped as a warning.
+    "change_trail": {"mode": "warn"},
     # changelog-fragment convention (config for the CI check + scaffolder).
     # towncrier-style: one file per PR, category-prefixed, under changelog.d/.
     "changelog_fragment": {

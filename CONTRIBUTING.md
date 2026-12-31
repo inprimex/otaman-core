@@ -38,6 +38,9 @@ Certificate of Origin: https://developercertificate.org/
 - For non-trivial changes, open an issue to discuss before sending a PR.
 - Keep PRs focused — one concern per PR makes review tractable.
 - Include tests for behavioural changes.
+- A change to shipped code names its reason on its own line in a commit message:
+  `Change: <spec change name>`, or `Small-fix: <reason>` for a fix that touches no
+  contract, schema or spec file. CI warns when the line is missing.
 - Run the test suite locally before submitting.
 
 ## Code of conduct
