@@ -109,6 +109,17 @@ jobs:
           --pr "${{ github.event.pull_request.number }}"
           --pr-body-file "${RUNNER_TEMP}/pr_body.txt"
 
+      # merged-change-trail 3.1: shipped code names its reason in a commit
+      # message. `warn` prints the finding and passes. Runs even when the
+      # fragment gate above failed, so both findings show in one run.
+      - name: Change trail
+        if: ${{ !cancelled() }}
+        run: >
+          uv run python -m otaman_core.change_trail
+          --check
+          --base "origin/${{ github.base_ref }}"
+          --mode warn
+
   # Aggregate gate: the single, rename-/matrix-churn-proof required check for
   # branch protection on main (fleet-uniform). `needs:` waits for every matrix
   # leg and the changelog gate; if any fails, ci-ok is skipped, which GitHub
