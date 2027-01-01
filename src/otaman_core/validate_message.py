@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 
 from otaman_core.frontmatter import cc_recipients, parse_bus_timestamp
+from otaman_core.proposal_chain import STEM_RE
 
 try:
     import yaml
@@ -454,6 +455,15 @@ def validate_message_content(
                 f"type '{msg_type}' is privileged and may only be sent with from: human "
                 f"(got from: {from_field!r}); this guards the platform's HITL guarantee"
             )
+
+    # spec-proposal-constitutional-gate 1.10: only the shape is checked here; whether
+    # the named request exists and is the sender's is proposal_chain's question.
+    if msg_type == "spec-change-request" and "revises" in fm:
+        revises = fm["revises"]
+        if not (isinstance(revises, str) and STEM_RE.fullmatch(revises)):
+            errors.append(f"revises must be the message stem of one request, got {revises!r}")
+        elif revises == fm.get("id"):
+            errors.append(f"revises names the request itself: {revises!r}")
 
     # delivery-authorization-envelope 1.1: a decision-required must NAME the
     # decision it is asking for — a bare "I am blocked" with no decision, blocked
