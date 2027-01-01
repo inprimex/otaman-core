@@ -16,6 +16,7 @@ per-critic-invocation cost telemetry that rides the platform usage plumbing (D6)
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -534,11 +535,21 @@ class CriticCost:
     change: str
     critic: str
     pass_index: int
-    input_tokens: int
-    output_tokens: int
-    usd: float
+    #: ``None`` for a number the harness did not report: unknown, never zero.
+    input_tokens: int | None
+    output_tokens: int | None
+    usd: float | None
     at: str
     route: str | None = None
+    model: str | None = None
+    #: One of :data:`CRITIC_OUTCOMES`; ``None`` while the session runs.
+    outcome: str | None = None
+    #: The id of the session the runner started.
+    session: str | None = None
+
+
+#: How a started critic session ended.
+CRITIC_OUTCOMES: tuple[str, ...] = ("completed", "failed", "timeout", "usage-limit")
 
 
 def record_critic_cost(
@@ -546,17 +557,20 @@ def record_critic_cost(
     *,
     critic: str,
     pass_index: int,
-    input_tokens: int,
-    output_tokens: int,
-    usd: float,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    usd: float | None,
     at: str,
     route: str | None = None,
+    model: str | None = None,
+    outcome: str | None = None,
+    session: str | None = None,
 ) -> CriticCost:
     """Build a :class:`CriticCost` for one critic invocation (1.4).
 
-    Validates non-negative counts and a sane ``pass_index`` (1 or 2 — the D2 cap);
-    raises :class:`ValueError` otherwise. The record is what the caller emits to
-    the usage sink — this module owns the shape, not the transport.
+    Validates non-negative counts (or ``None`` for unknown), a sane ``pass_index``
+    (1 or 2 — the D2 cap) and a known ``outcome``; raises :class:`ValueError`
+    otherwise. :mod:`otaman_core.critic_session` writes the records to disk.
 
     ``route`` is the resolved route id the invocation ran on (from
     :func:`otaman_core.llm_router.effective_route`), or ``None`` for the backend default
@@ -565,8 +579,11 @@ def record_critic_cost(
     """
     if pass_index < 1 or pass_index > 2:
         raise ValueError(f"pass_index must be 1 or 2 (D2 cap), got {pass_index}")
-    if min(input_tokens, output_tokens) < 0 or usd < 0:
-        raise ValueError("token counts and usd must be non-negative")
+    for number in (input_tokens, output_tokens, usd):
+        if number is not None and not (math.isfinite(number) and number >= 0):
+            raise ValueError("token counts and usd must be non-negative, or None if unknown")
+    if outcome is not None and outcome not in CRITIC_OUTCOMES:
+        raise ValueError(f"outcome must be one of {', '.join(CRITIC_OUTCOMES)}, got {outcome!r}")
     return CriticCost(
         change=change,
         critic=critic,
@@ -576,22 +593,35 @@ def record_critic_cost(
         usd=usd,
         at=at,
         route=route,
+        model=model,
+        outcome=outcome,
+        session=session,
     )
 
 
 def total_critic_cost(records: Iterable[CriticCost]) -> dict[str, Any]:
-    """Aggregate critic-cost records: invocation count, tokens, and total USD."""
+    """Aggregate critic-cost records: invocation count, tokens, and total USD.
+
+    A total with an unknown part is ``None``: adding only the known parts would
+    count the unknown ones as zero.
+    """
     recs = list(records)
+
+    def _total(values: list[Any]) -> Any:
+        return None if any(v is None for v in values) else sum(values)
+
+    usd = _total([r.usd for r in recs])
     return {
         "invocations": len(recs),
-        "input_tokens": sum(r.input_tokens for r in recs),
-        "output_tokens": sum(r.output_tokens for r in recs),
-        "usd": round(sum(r.usd for r in recs), 6),
+        "input_tokens": _total([r.input_tokens for r in recs]),
+        "output_tokens": _total([r.output_tokens for r in recs]),
+        "usd": None if usd is None else round(usd, 6),
     }
 
 
 __all__ = [
     "CRITICAL_FIELDS",
+    "CRITIC_OUTCOMES",
     "DEFAULT_REQUIRED_FIELDS",
     "SCORE_TIERS",
     "CriticCost",
