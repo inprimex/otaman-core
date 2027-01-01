@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 import uuid
 from collections.abc import Iterator, Mapping
@@ -42,14 +43,26 @@ from otaman_core.verification_gates import (
     parse_verification_gates,
 )
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows
-    fcntl = None  # type: ignore[assignment]
-try:
+if sys.platform == "win32":  # pragma: no cover - not reached on POSIX
     import msvcrt
-except ImportError:  # pragma: no cover - POSIX
-    msvcrt = None  # type: ignore[assignment]
+
+    def _try_lock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+    def _unlock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _try_lock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
 
 GATES_FILE = "verification-gates.yaml"
 COST_RECORD = Path(".agents") / "usage" / "critic-cost.jsonl"
@@ -129,13 +142,7 @@ def _locked(root: Path) -> Iterator[None]:
         deadline = time.monotonic() + _LOCK_SECONDS
         while True:
             try:
-                if fcntl is not None:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                elif msvcrt is not None:  # pragma: no cover - Windows
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:  # pragma: no cover - no locking at all
-                    raise CriticRecordError("this system cannot lock the cost record")
+                _try_lock(handle.fileno())
                 break
             except OSError as exc:
                 if time.monotonic() >= deadline:
@@ -144,11 +151,7 @@ def _locked(root: Path) -> Iterator[None]:
         try:
             yield
         finally:
-            if fcntl is not None:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            elif msvcrt is not None:  # pragma: no cover - Windows
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            _unlock(handle.fileno())
 
 
 def _read(root: Path) -> list[dict[str, Any]]:
