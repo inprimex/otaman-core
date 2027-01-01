@@ -154,6 +154,10 @@ VALID_TYPES = {
     # decision). Schema + the derived blocked verdict live in
     # otaman_core.security_gate_report; plugin emits it (1.7), cli renders it.
     "security-gate-report",
+    # spec-proposal-constitutional-gate: the Stage-2 critic's verdict on a
+    # spec-change-request, critic agent -> proposer + human queue. plugin writes it,
+    # cli renders it on the console proposal row and in spec status.
+    "spec-proposal-critique-result",
 }
 
 #: decision-required carries four pieces of information (the delta): the agent
@@ -202,6 +206,8 @@ MACHINE_EMITTED_TYPES: frozenset[str] = frozenset(
         # the security gate and fswatch's post-commit hook
         "security-gate-report",
         "post-commit-review",
+        # the critique's result command, which derives the verdict from the findings
+        "spec-proposal-critique-result",
         # the spec lifecycle's own notices, emitted by the stage machine
         "spec-approval-pending",
         "request-human-review",
