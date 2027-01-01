@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from otaman_core._resolve import find_maestro_root
+from otaman_core.citations import check_citations
 from otaman_core.registry_access import read_register_fast
 from otaman_core.scr_template import SECTION_KEYS, section_bodies
 
@@ -33,7 +34,11 @@ from otaman_core.scr_template import SECTION_KEYS, section_bodies
 
 @dataclass(frozen=True)
 class LintFinding:
-    """One deterministic-lint finding. ``level`` is ``"error"`` or ``"warn"``."""
+    """One deterministic-lint finding.
+
+    ``level`` is ``"error"``, ``"warn"`` or ``"info"``; ``"info"`` says what was not
+    checked and does not change the score.
+    """
 
     code: str
     level: str
@@ -260,6 +265,43 @@ def _missing_field_detail(field: str) -> str:
     return f"required field {field!r} is missing or empty"
 
 
+#: The sections that report what the author observed, so what they cite must exist.
+_FACTUAL_SECTIONS = ("problem", "evidence", "impact", "workaround")
+
+#: How many unchecked references the one "not checked" finding names.
+_NOT_CHECKED_SHOWN = 8
+
+
+def _reference_findings(
+    proposal: Mapping[str, Any], repos: set[str], program_root: Path | None
+) -> list[LintFinding]:
+    """Message stems, change ids, requirements and file paths (:mod:`.citations`)."""
+    text = _field_text(proposal.get("body")) or "\n\n".join(
+        _field_text(proposal.get(f)) for f in CRITICAL_FIELDS
+    )
+    factual = "\n\n".join(_field_text(proposal.get(f)) for f in _FACTUAL_SECTIONS)
+    root = program_root if program_root is not None else _program_of_cwd(repos)
+    report = check_citations(text, root, factual=factual)
+    findings = [
+        LintFinding(
+            "unresolved-citation", "error", f"cited {ref!r} does not resolve: {why}", "body"
+        )
+        for ref, why in report.unresolved
+    ]
+    if report.not_checked:
+        shown = "; ".join(f"{ref} ({why})" for ref, why in report.not_checked[:_NOT_CHECKED_SHOWN])
+        more = len(report.not_checked) - _NOT_CHECKED_SHOWN
+        findings.append(
+            LintFinding(
+                "citation-not-checked",
+                "info",
+                f"not checked: {shown}" + (f"; and {more} more" if more > 0 else ""),
+                "body",
+            )
+        )
+    return findings
+
+
 #: A JTBD id cited anywhere in a proposal; the number is what identifies it.
 _JTBD_CITATION = re.compile(r"\bJTBD-(\d+)\b")
 
@@ -355,7 +397,7 @@ def _citation_findings(
             return [
                 LintFinding(
                     "citations-unchecked",
-                    "warn",
+                    "info",
                     "cited JTBD ids were not checked: the outcome register could "
                     f"not be read ({type(exc).__name__})",
                     "body",
@@ -397,7 +439,9 @@ def lint_proposal(
        resolve. Every JTBD id cited in the text must resolve against
        ``known_outcomes`` or, without it, the outcome register of the program at
        ``program_root`` (default: the program around the working directory, used
-       only when it declares exactly ``platform_repos``);
+       only when it declares exactly ``platform_repos``). Message stems, change
+       ids, ``Requirement: <name>`` and file paths are looked up there too
+       (:func:`otaman_core.citations.check_citations`);
     3. **secret scan** — the ``body`` is scanned by :func:`scan_secrets` (error
        per pattern hit — the CODE only, never the secret);
     4. **no placeholders** — TBD/TODO/FIXME/??? in any :data:`CRITICAL_FIELDS`
@@ -477,6 +521,7 @@ def lint_proposal(
             )
 
     findings.extend(_citation_findings(proposal, repos, outcomes, program_root))
+    findings.extend(_reference_findings(proposal, repos, program_root))
 
     # 3. secret scan on body
     for code in scan_secrets(_field_text(proposal.get("body"))):
