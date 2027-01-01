@@ -66,6 +66,75 @@ POLICIES: tuple[str, ...] = (
 )
 
 
+#: The one hook whose critics the platform may start itself, so the only one that
+#: takes a ``session:`` block (spec-proposal-constitutional-gate).
+SESSION_HOOK = "spec-proposal-critique"
+
+#: The model aliases ``session.model`` may name. ``inherit`` is not one: it would
+#: run whatever the harness defaults to.
+CRITIC_MODELS: tuple[str, ...] = ("fable", "opus", "sonnet", "haiku")
+DEFAULT_CRITIC_MODEL = "haiku"
+DEFAULT_MAX_PASSES = 2
+DEFAULT_MAX_SESSIONS = 4
+
+
+@dataclass(frozen=True)
+class SessionSettings:
+    """``hooks.spec-proposal-critique.session``: may the platform start critics?
+
+    :attr:`on` is true only when ``auto-start`` is the boolean ``true`` and no value
+    in the block is wrong. A wrong value is named in :attr:`problems`; it does not
+    fail the file, so critic selection keeps working.
+    """
+
+    auto_start: bool = False
+    model: str = DEFAULT_CRITIC_MODEL
+    max_passes: int = DEFAULT_MAX_PASSES
+    #: Sessions per proposal, all passes together; 0 is no limit.
+    max_sessions: int = DEFAULT_MAX_SESSIONS
+    problems: tuple[str, ...] = ()
+
+    @property
+    def on(self) -> bool:
+        return self.auto_start is True and not self.problems
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def parse_session_settings(block: Any) -> SessionSettings:
+    """Read a ``session:`` block. Never raises: whatever is wrong turns it off."""
+    where = f"hooks.{SESSION_HOOK}.session"
+    if not isinstance(block, Mapping):
+        return SessionSettings(problems=(f"{where} must be a mapping, got {block!r}",))
+    problems: list[str] = []
+    stray = set(block) - {"auto-start", "model", "max-passes", "max-sessions"}
+    if stray:
+        problems.append(f"{where}: unknown key(s) {sorted(map(str, stray))!r}")
+    auto_start = block.get("auto-start", False)
+    if not isinstance(auto_start, bool):
+        problems.append(f"{where}.auto-start must be true or false, got {auto_start!r}")
+    model = block.get("model", DEFAULT_CRITIC_MODEL)
+    if model not in CRITIC_MODELS:
+        problems.append(
+            f"{where}.model: unknown model {model!r}; one of {', '.join(CRITIC_MODELS)}"
+        )
+    max_passes = block.get("max-passes", DEFAULT_MAX_PASSES)
+    if not (_is_int(max_passes) and max_passes in (1, 2)):
+        problems.append(f"{where}.max-passes must be 1 or 2, got {max_passes!r}")
+    max_sessions = block.get("max-sessions", DEFAULT_MAX_SESSIONS)
+    if not (_is_int(max_sessions) and max_sessions >= 0):
+        problems.append(
+            f"{where}.max-sessions must be a whole number, 0 for no limit, got {max_sessions!r}"
+        )
+    if problems:
+        return SessionSettings(problems=tuple(problems))
+    return SessionSettings(
+        auto_start=auto_start, model=model, max_passes=max_passes, max_sessions=max_sessions
+    )
+
+
 class VerificationGatesError(ValueError):
     """A malformed ``verification-gates.yaml`` — unknown policy, bad shape."""
 
@@ -91,6 +160,8 @@ class HookPolicy:
     fallback: str | None = None
     sensitivity_overrides: Mapping[str, str] = field(default_factory=dict)
     target_role: str | None = None
+    #: Set only on :data:`SESSION_HOOK` when it has a ``session:`` block.
+    session: SessionSettings | None = None
 
 
 @dataclass(frozen=True)
@@ -231,7 +302,10 @@ def parse_verification_gates(data: Any) -> VerificationGatesConfig:
     for hook, raw in raw_hooks.items():
         if not isinstance(raw, Mapping):
             raise VerificationGatesError(f"hooks.{hook} must be a mapping")
-        stray = set(raw) - {"primary", "fallback", "sensitivity-overrides", "target-role"}
+        known = {"primary", "fallback", "sensitivity-overrides", "target-role"}
+        if hook == SESSION_HOOK:
+            known.add("session")
+        stray = set(raw) - known
         if stray:
             raise VerificationGatesError(f"hooks.{hook}: unknown key(s) {sorted(stray)!r}")
         if "primary" not in raw:
@@ -255,6 +329,7 @@ def parse_verification_gates(data: Any) -> VerificationGatesConfig:
             fallback=fallback,
             sensitivity_overrides=overrides,
             target_role=target_role,
+            session=parse_session_settings(raw["session"]) if "session" in raw else None,
         )
 
     # Configuration-completeness (csp 1.4): every hook's primary/fallback pairing must be
@@ -422,7 +497,14 @@ def select_critics(
 
 
 __all__ = [
+    "CRITIC_MODELS",
+    "DEFAULT_CRITIC_MODEL",
+    "DEFAULT_MAX_PASSES",
+    "DEFAULT_MAX_SESSIONS",
     "POLICIES",
+    "SESSION_HOOK",
+    "SessionSettings",
+    "parse_session_settings",
     "HookPolicy",
     "SelectionContext",
     "SelectionResult",

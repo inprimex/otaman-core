@@ -59,6 +59,26 @@ properties:
             The default role role-based selects by (csp 1.6), declared per hook so it is
             visible to the parse and resolvable from a checkout. Required (enforced
             semantically) for any hook naming role-based as primary or fallback.
+        session:
+          type: object
+          description: >-
+            Only on spec-proposal-critique: may the platform start the critic session
+            itself. Off unless auto-start is the boolean true.
+          additionalProperties: false
+          properties:
+            auto-start:
+              type: boolean
+            model:
+              type: string
+              enum: [fable, opus, sonnet, haiku]
+            max-passes:
+              type: integer
+              minimum: 1
+              maximum: 2
+            max-sessions:
+              type: integer
+              minimum: 0
+              description: "Sessions per proposal, all passes together; 0 is no limit."
         sensitivity-overrides:
           type: object
           description: "sensitivity class -> the policy that replaces primary for that class."
