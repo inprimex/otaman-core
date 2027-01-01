@@ -19,7 +19,9 @@ The four policies (proposal §What-changes):
 ``verification-gates.yaml`` is the single home for gate configuration (per-hook
 ``primary``/``fallback`` policy + ``sensitivity-overrides`` + ``clearances`` + a
 ``roles`` table); sghc's ``security-gates`` block migrates here (csp 1.2), retiring its
-relocation note.
+relocation note. The block's shape belongs to :mod:`otaman_core.security_gates`; this
+parse accepts the key, validates it with that module's parser and otherwise ignores it
+(hook-c reads it through :func:`~otaman_core.security_gates.resolve_security_gates`).
 
 Coverage is configuration-complete (csp 1.4/1.6): the ``roles`` table (agent -> roles) and
 a per-hook ``target_role`` make ``role-based`` resolvable from config alone — both inputs
@@ -51,6 +53,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
+
+from otaman_core.security_gates import SecurityGatesError, parse_security_gates
 
 #: The four critic-selection policies (proposal). ``primary``/``fallback`` and every
 #: ``sensitivity-overrides`` value must name one of these.
@@ -195,9 +199,16 @@ def parse_verification_gates(data: Any) -> VerificationGatesConfig:
     # this a tenant's ``roles:`` (or a typo'd ``clearances``) parsed clean and VANISHED —
     # the config said one thing, the engine saw another (cli 20261003T044540). Especially
     # load-bearing now that ``roles:`` is a real key a tenant will reach for.
-    stray_top = set(data) - {"clearances", "hooks", "roles"}
+    stray_top = set(data) - {"clearances", "hooks", "roles", "security-gates"}
     if stray_top:
         raise VerificationGatesError(f"unknown top-level key(s) {sorted(stray_top)!r}")
+
+    # hook-c's block shares this file. Accepted and validated here by its own parser, so
+    # there is one definition of its shape; critic selection reads nothing from it.
+    try:
+        parse_security_gates(data.get("security-gates"))
+    except SecurityGatesError as exc:
+        raise VerificationGatesError(str(exc)) from exc
 
     clearances: dict[str, tuple[str, ...]] = {}
     raw_clear = data.get("clearances", {})
