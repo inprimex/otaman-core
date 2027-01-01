@@ -27,6 +27,19 @@ properties:
       items:
         type: string
 
+  security-gates:
+    type: [object, "null"]
+    description: >-
+      Hook C's cost-stratified ladder, migrated here from platform.yaml. Its shape is
+      validated semantically by otaman_core.security_gates.parse_security_gates.
+    properties:
+      languages:
+        type: object
+      repos:
+        type: object
+      relocation-note:
+        type: string
+
   hooks:
     type: object
     description: "Per-hook critic-selection policy, keyed by hook name."

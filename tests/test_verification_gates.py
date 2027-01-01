@@ -16,6 +16,7 @@ try:
 except ImportError:  # pragma: no cover
     pytest.skip("PyYAML not installed", allow_module_level=True)
 
+from otaman_core.security_gates import resolve_security_gates
 from otaman_core.verification_gates import (
     POLICIES,
     SelectionContext,
@@ -392,3 +393,52 @@ def test_proposer_also_excluded_from_fallback():
     assert "core-agent" not in r.critics
     assert r.critics == ()  # both policies emptied by exclusion
     assert r.excluded_proposer is True
+
+
+# --- security-gates lives in this file too (csp: single home) ----------------
+
+_SECURITY_BLOCK = {
+    "languages": {"python": {"ci-fast": {"tools": ["ruff", "bandit"], "timeout": 300}}}
+}
+
+
+def test_parse_accepts_the_migrated_security_gates_block():
+    moved = parse_verification_gates({**_CONFIG_DATA, "security-gates": _SECURITY_BLOCK})
+    assert moved == _cfg()  # critic selection is unaffected by the move
+
+
+def test_parse_accepts_a_file_holding_only_security_gates():
+    assert parse_verification_gates({"security-gates": _SECURITY_BLOCK}).hooks == {}
+
+
+def test_parse_validates_the_security_gates_block():
+    bad = {"languages": {"python": {"ci-fsat": {"tools": ["ruff"]}}}}
+    with pytest.raises(VerificationGatesError, match="security-gates.*unknown layer 'ci-fsat'"):
+        parse_verification_gates({"security-gates": bad})
+
+
+def test_parse_still_refuses_unknown_keys_beside_security_gates():
+    with pytest.raises(VerificationGatesError, match="unknown top-level key.*securty-gates"):
+        parse_verification_gates({"security-gates": _SECURITY_BLOCK, "securty-gates": {}})
+
+
+def test_security_gates_resolve_identically_before_and_after_the_move():
+    before = resolve_security_gates({"security-gates": _SECURITY_BLOCK}, _CONFIG_DATA)
+    moved = {**_CONFIG_DATA, "security-gates": _SECURITY_BLOCK}
+    parse_verification_gates(moved)
+    assert resolve_security_gates({}, moved) == before
+
+
+def test_schema_accepts_the_security_gates_block():
+    jsonschema = pytest.importorskip("jsonschema")
+    schema_path = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "otaman_core"
+        / "schemas"
+        / "verification-gates-schema.yaml"
+    )
+    schema = yaml.safe_load(schema_path.read_text(encoding="utf-8"))
+    v = jsonschema.Draft7Validator(schema)
+    assert v.is_valid({**_CONFIG_DATA, "security-gates": _SECURITY_BLOCK})
+    assert not v.is_valid({"securty-gates": {}})
