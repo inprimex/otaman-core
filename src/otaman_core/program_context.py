@@ -17,6 +17,9 @@ Enumeration (:func:`enumerate_programs`) is the read primitive: the
 read through :func:`otaman_core.lifecycle.read_program_state` (the one state read
 point) so an ``archived`` program is marked, not hidden.
 
+A program name is unique within an org only. An explicit bare name that two orgs hold
+is refused (:class:`AmbiguousProgramError`); ``<org>/<name>`` names one of them.
+
 Pure except for the directory scan and the lifecycle-registry read; the picker is a
 caller-supplied callback (the cli provides the ``-i`` selection UX), so this module
 holds no TTY logic — the caller decides interactivity and passes ``picker`` or not.
@@ -47,6 +50,11 @@ class Program:
     state: str = DEFAULT_STATE
 
     @property
+    def qualified_name(self) -> str:
+        """``<org>/<name>``: the form that names this program and no other."""
+        return f"{self.org}/{self.name}"
+
+    @property
     def archived(self) -> bool:
         return self.state == "archived"
 
@@ -62,6 +70,30 @@ class ProgramContextError(ValueError):
     def __init__(self, message: str, programs: list[Program]):
         super().__init__(message)
         self.programs = programs
+
+
+class AmbiguousProgramError(ProgramContextError):
+    """An explicit bare name that programs in more than one org share.
+
+    :attr:`requested` is the name as given. :attr:`programs` holds only the programs
+    that share it, sorted by org; print each one's ``qualified_name`` and ``path``.
+    Any of those ``qualified_name`` values is accepted as the explicit name.
+    """
+
+    def __init__(self, requested: str, candidates: list[Program]):
+        lines = [
+            f"  {p.qualified_name}  {p.path}{'  [archived]' if p.archived else ''}"
+            for p in candidates
+        ]
+        message = "\n".join(
+            [
+                f"program name {requested!r} is ambiguous; {len(candidates)} programs have it:",
+                *lines,
+                "Name one as <org>/<name>.",
+            ]
+        )
+        super().__init__(message, candidates)
+        self.requested = requested
 
 
 def _has_program_marker(d: Path) -> bool:
@@ -162,9 +194,11 @@ def resolve_program(
 ) -> Program:
     """Resolve the program in context by the ruled precedence, or refuse.
 
-    1. **explicit** — *explicit* names a program; it resolves against the enumeration
-       and, if unknown, refuses naming the available programs (an explicit miss is an
-       error, not a fall-through — the caller asked for a specific one).
+    1. **explicit** — *explicit* names a program, as ``<name>`` or ``<org>/<name>``; it
+       resolves against the enumeration and, if unknown, refuses naming the available
+       programs (an explicit miss is an error, not a fall-through — the caller asked for
+       a specific one). A bare name held by more than one org raises
+       :class:`AmbiguousProgramError`, wherever *cwd* is.
     2. **cwd walk** — *cwd* inside a program tree resolves to that program
        (:func:`program_of_path`), no enumeration needed.
     3. **picker** — on a TTY the caller passes *picker*; it is called with the
@@ -183,9 +217,14 @@ def resolve_program(
         return programs
 
     if explicit is not None:
-        match = next((p for p in _programs() if p.name == explicit), None)
-        if match is not None:
-            return match
+        # a program name is a directory name, so it never holds a "/" itself
+        matches = [
+            p for p in _programs() if explicit == (p.qualified_name if "/" in explicit else p.name)
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            raise AmbiguousProgramError(explicit, matches)
         raise ProgramContextError(
             f"no program named {explicit!r}; available: "
             f"{', '.join(p.name for p in _programs()) or '(none)'}",
@@ -206,6 +245,7 @@ def resolve_program(
 
 
 __all__ = [
+    "AmbiguousProgramError",
     "Picker",
     "Program",
     "ProgramContextError",
