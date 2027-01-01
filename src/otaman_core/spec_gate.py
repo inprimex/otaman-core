@@ -119,6 +119,7 @@ def proposal_from_scr(
     openspec: Mapping[str, Any] | None = None,
     *,
     subject: str | None = None,
+    known_repos: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Map a real SCR body (+ its ``.openspec.yaml``) to a :func:`lint_proposal` input.
 
@@ -128,6 +129,9 @@ def proposal_from_scr(
     seven decision-grade sections <- their bodies (``scr_template.section_bodies``);
     ``affected_repos`` <- the Routing section (:func:`_repos_from_routing`).
     ``artifacts`` is deliberately NOT produced.
+
+    With *known_repos* (the repos ``platform.yaml`` declares), ``affected_repos`` is
+    every one of them named anywhere in Routing, and no other name.
     """
     mapping: dict[str, Any] = dict(section_bodies(scr_body))
     mapping["title"] = subject.strip() if subject else _subject_from_body(scr_body)
@@ -140,7 +144,10 @@ def proposal_from_scr(
         # outcome only if no outcome-id is present.
         outcome = openspec.get("outcome-id") or openspec.get("outcome")
         mapping["outcome"] = outcome if outcome is not None else ""
-    mapping["affected_repos"] = _repos_from_routing(mapping.get("routing", "") or "")
+    mapping["affected_repos"] = _repos_from_routing(
+        mapping.get("routing", "") or "",
+        known_repos=frozenset(known_repos) if known_repos is not None else None,
+    )
     return mapping
 
 

@@ -1002,3 +1002,25 @@ class TestSubjectRefusesAnIndentedCliErrorMarker:
 
     def test_a_tab_before_the_marker_is_also_output(self) -> None:
         assert subject_refusal("blocked:\t\t[!] Change name required") is not None
+
+
+class TestCritiqueResultType:
+    """spec-proposal-gate: critic agent -> proposer + human queue."""
+
+    TYPE = "spec-proposal-critique-result"
+
+    @pytest.mark.parametrize("to", ["cli-agent", "human"])
+    def test_a_critic_agent_can_write_it(self, tmp_path, to):
+        errors, _ = validate_message(
+            _write_msg(tmp_path, _valid_fm(type=self.TYPE, to=to, **{"from": "web-agent"}))
+        )
+        assert errors == []
+
+    def test_written_by_the_critique_command_not_by_hand(self):
+        assert self.TYPE in MACHINE_EMITTED_TYPES
+        assert self.TYPE not in HAND_SENDABLE_TYPES
+        assert self.TYPE not in PRIVILEGED_TYPES
+
+    def test_never_broadcast(self, tmp_path):
+        errors, _ = validate_message(_write_msg(tmp_path, _valid_fm(type=self.TYPE, to="all")))
+        assert any("must not use 'to: all'" in e for e in errors)

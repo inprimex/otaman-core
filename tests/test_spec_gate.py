@@ -605,3 +605,15 @@ class TestOneWordRepoInRouting:
             _clean_proposal(affected_repos=[], routing=routing), platform_repos=["app", "dev"]
         )
         assert _codes(result) == ["missing-field"]
+
+
+class TestExtractorTakesDeclaredRepos:
+    BODY = "### Routing\napp and specs change.\n"
+
+    @pytest.mark.parametrize("make", [list, set, iter])
+    def test_known_repos_is_passed_on(self, make):
+        got = proposal_from_scr(self.BODY, known_repos=make(["specs", "app", "dev"]))
+        assert got["affected_repos"] == ["app", "specs"]
+
+    def test_without_it_the_extraction_is_positional(self):
+        assert proposal_from_scr(self.BODY)["affected_repos"] == []
