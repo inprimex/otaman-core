@@ -7,6 +7,10 @@ answer and the same count, so both live here. The settings are
 ``<otaman-folder>/.agents/usage/critic-cost.jsonl``, one line per session. This
 module is the only writer of that file.
 
+A request that revises another is the same proposal
+(:mod:`otaman_core.proposal_chain`): passes and ``max-sessions`` are counted, and
+lines are recorded, under the FIRST request's stem, whichever stem the caller passes.
+
 The life of one session:
 
 1. :func:`reserve_session` — asks, and in the same locked step writes the line, so
@@ -36,6 +40,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from otaman_core.proposal_chain import RevisionError, request_chain
 from otaman_core.spec_gate import CriticCost, record_critic_cost
 from otaman_core.verification_gates import (
     SESSION_HOOK,
@@ -75,6 +80,7 @@ PASS_LIMIT = "pass-limit"
 SESSION_LIMIT = "session-limit"
 ALREADY_STARTED = "already-started"  # this critic had this pass; no retry
 NO_RECORD = "no-record"  # the count cannot be read or written
+BAD_REFERENCE = "bad-reference"  # the request or what it revises cannot be followed
 
 _LOCK_SECONDS = 10.0
 
@@ -93,6 +99,8 @@ class SessionDecision:
     model: str | None = None
     #: From :func:`reserve_session` when allowed: hand it to finish or release.
     reservation: str | None = None
+    #: The first request's stem, which the session counts under.
+    proposal: str | None = None
 
 
 def _unique_key_loader() -> Any:
@@ -238,16 +246,16 @@ def read_critic_costs(root: Path) -> list[CriticCost]:
 def _decide(
     settings: SessionSettings,
     lines: list[dict[str, Any]],
-    proposal: str,
+    chain: list[str],
     critic: str,
     pass_index: int,
 ) -> SessionDecision:
     def no(code: str, reason: str) -> SessionDecision:
-        return SessionDecision(False, code, reason)
+        return SessionDecision(False, code, reason, proposal=chain[-1])
 
     if type(pass_index) is not int or not 1 <= pass_index <= settings.max_passes:
         return no(PASS_LIMIT, f"pass {pass_index} is not allowed: max-passes {settings.max_passes}")
-    mine = [line for line in lines if line["change"] == proposal]
+    mine = [line for line in lines if line["change"] in chain]
     if any(line.get("critic") == critic and line.get("pass") == pass_index for line in mine):
         return no(ALREADY_STARTED, f"{critic} already had a session for pass {pass_index}")
     if settings.max_sessions and len(mine) >= settings.max_sessions:
@@ -255,7 +263,14 @@ def _decide(
             SESSION_LIMIT,
             f"the limit of {settings.max_sessions} sessions per proposal (max-sessions) is reached",
         )
-    return SessionDecision(True, ALLOWED, "", model=settings.model)
+    return SessionDecision(True, ALLOWED, "", model=settings.model, proposal=chain[-1])
+
+
+def _chain(root: Path, proposal: str) -> list[str] | SessionDecision:
+    try:
+        return request_chain(root, proposal)
+    except RevisionError as exc:
+        return SessionDecision(False, BAD_REFERENCE, str(exc))
 
 
 def _switched_off(settings: SessionSettings) -> SessionDecision | None:
@@ -271,17 +286,20 @@ def may_start_session(
 ) -> SessionDecision:
     """May a session start now? Reserves nothing: for showing, not for starting.
 
-    *root* is the otaman folder; *proposal* the proposal's message stem, the same
-    string for every pass of that proposal.
+    *root* is the otaman folder; *proposal* the message stem of the
+    spec-change-request being critiqued.
     """
     settings = load_session_settings(root)
     if refusal := _switched_off(settings):
         return refusal
+    chain = _chain(root, proposal)
+    if isinstance(chain, SessionDecision):
+        return chain
     try:
         if not (Path(root) / COST_RECORD).parent.is_dir():
-            return _decide(settings, [], proposal, critic, pass_index)
+            return _decide(settings, [], chain, critic, pass_index)
         with _locked(root):
-            return _decide(settings, _read(root), proposal, critic, pass_index)
+            return _decide(settings, _read(root), chain, critic, pass_index)
     except (CriticRecordError, OSError) as exc:
         return SessionDecision(False, NO_RECORD, str(exc))
 
@@ -298,15 +316,18 @@ def reserve_session(
     settings = load_session_settings(root)
     if refusal := _switched_off(settings):
         return refusal
+    chain = _chain(root, proposal)
+    if isinstance(chain, SessionDecision):
+        return chain
     try:
         with _locked(root):
             lines = _read(root)
-            decision = _decide(settings, lines, proposal, critic, pass_index)
+            decision = _decide(settings, lines, chain, critic, pass_index)
             if not decision.allowed:
                 return decision
             reservation = uuid.uuid4().hex
             cost = record_critic_cost(
-                proposal,
+                chain[-1],
                 critic=critic,
                 pass_index=pass_index,
                 input_tokens=None,
@@ -319,7 +340,9 @@ def reserve_session(
             _write(root, [*lines, _line(cost, reservation)])
     except (CriticRecordError, OSError) as exc:
         return SessionDecision(False, NO_RECORD, str(exc))
-    return SessionDecision(True, ALLOWED, "", model=settings.model, reservation=reservation)
+    return SessionDecision(
+        True, ALLOWED, "", model=settings.model, reservation=reservation, proposal=chain[-1]
+    )
 
 
 def _open_line(lines: list[dict[str, Any]], reservation: str) -> int:
@@ -377,6 +400,7 @@ def release_session(root: Path, reservation: str) -> None:
 __all__ = [
     "ALLOWED",
     "ALREADY_STARTED",
+    "BAD_REFERENCE",
     "BAD_SETTING",
     "COST_RECORD",
     "NO_RECORD",

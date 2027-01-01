@@ -40,7 +40,25 @@ def _gates(root: Path, session: str | None = "{auto-start: true}") -> Path:
     return root
 
 
+def _request(root, stem, *, revises=None, sender="cli-agent", folder="active", extra=""):
+    path = root / ".agents" / "bus" / folder / f"{stem}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = f"revises: {revises}\n" if revises is not None else ""
+    path.write_text(
+        f"---\nid: {stem}\nfrom: {sender}\nto: human\ntype: spec-change-request\n"
+        f"{line}{extra}---\n\n## Subject: t\n",
+        encoding="utf-8",
+    )
+    return stem
+
+
+def _filed(root, stem):
+    if not list(root.glob(f".agents/bus/**/{stem}.md")):
+        _request(root, stem)
+
+
 def _reserve(root, critic="core-agent", pass_index=1, proposal=_PROPOSAL):
+    _filed(root, proposal)
     return reserve_session(root, proposal, critic=critic, pass_index=pass_index)
 
 
@@ -204,6 +222,7 @@ def test_a_start_that_never_ran_uses_nothing(tmp_path):
 
 def test_asking_reserves_nothing(tmp_path):
     _gates(tmp_path, "{auto-start: true, max-sessions: 1}")
+    _filed(tmp_path, _PROPOSAL)
     for _ in range(2):
         assert may_start_session(tmp_path, _PROPOSAL, critic="core-agent", pass_index=1).allowed
     assert not (tmp_path / COST_RECORD).exists()
@@ -222,6 +241,7 @@ print(d.code)
 
 def test_two_starts_at_once_do_not_both_take_the_last_place(tmp_path):
     _gates(tmp_path, "{auto-start: true, max-sessions: 1}")
+    _request(tmp_path, "p")
     go = tmp_path / "go"
     racers = [
         subprocess.Popen(
