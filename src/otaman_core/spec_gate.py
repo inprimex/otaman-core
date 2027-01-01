@@ -16,11 +16,15 @@ per-critic-invocation cost telemetry that rides the platform usage plumbing (D6)
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+from otaman_core._resolve import find_maestro_root
+from otaman_core.registry_access import read_register_fast
 from otaman_core.scr_template import SECTION_KEYS, section_bodies
 
 # ---------------------------------------------------------------------------
@@ -91,11 +95,16 @@ def _repos_from_routing(routing_text: str, known_repos: frozenset[str] | None = 
         # proxies for identity. Scans the WHOLE section because trailing prose
         # can no longer contribute a false positive — spec-agent's own Routing
         # put its second repo in the SECOND sentence, which the bound discarded.
-        found: list[str] = []
-        for token in _REPO_SLUG_RE.findall(routing_text):
-            if token in known_repos and token not in found:
-                found.append(token)
-        return found
+        # Each declared name is looked for as a whole word, so a one-word name
+        # ("app") counts too. A one-word name must also not be a part of a dotted
+        # name ("dev.example.org").
+        hits: list[tuple[int, str]] = []
+        for name in known_repos:
+            before, after = (r"[\w-]", r"[\w-]") if "-" in name else (r"[\w.-]", r"[\w-]|\.\w")
+            match = re.search(rf"(?<!{before}){re.escape(name)}(?!{after})", routing_text)
+            if match:
+                hits.append((match.start(), name))
+        return [name for _, name in sorted(hits)]
     head = re.split(r"\.\s|\n", routing_text, maxsplit=1)[0]
     out: list[str] = []
     for clause in re.split(r"[,;]", head):
@@ -244,6 +253,122 @@ def _missing_field_detail(field: str) -> str:
     return f"required field {field!r} is missing or empty"
 
 
+#: A JTBD id cited anywhere in a proposal; the number is what identifies it.
+_JTBD_CITATION = re.compile(r"\bJTBD-(\d+)\b")
+
+#: The number(s) a registry id declares: ``JTBD-57-slug``, or a range ``JTBD-99-102-slug``.
+_JTBD_DECLARED = re.compile(r"^JTBD-(\d+)(?:-(\d+)(?=-|$))?")
+
+
+def _jtbd_numbers(ids: Iterable[str]) -> set[int]:
+    matches = (_JTBD_DECLARED.match(str(i).strip()) for i in ids)
+    return {int(n) for m in matches if m for n in m.groups() if n}
+
+
+def _load_platform(root: Path) -> Mapping[str, Any]:
+    import yaml
+
+    data = yaml.safe_load((root / "platform.yaml").read_text(encoding="utf-8"))
+    return data if isinstance(data, Mapping) else {}
+
+
+def _repo_entries(platform: Mapping[str, Any]) -> dict[str, str]:
+    """``{name: path}`` for the repos ``platform.yaml`` declares."""
+    out: dict[str, str] = {}
+    for repo in platform.get("repos") or []:
+        entry = repo if isinstance(repo, Mapping) else {"name": repo}
+        if entry.get("name"):
+            out[str(entry["name"])] = str(entry.get("path") or "")
+    return out
+
+
+def _program_of_cwd(repos: set[str]) -> Path | None:
+    """The program around the working directory, if it declares exactly *repos*.
+
+    The match ties the register to the program being linted: a caller linting
+    another program's proposal gets no citation check, never the wrong register.
+    """
+    try:
+        root = find_maestro_root()
+        if root is None or set(_repo_entries(_load_platform(root))) != repos:
+            return None
+    except Exception:  # noqa: BLE001 - advisory lint; no program means nothing to check
+        return None
+    return root
+
+
+def _declared_jtbd(root: Path) -> set[int] | None:
+    """JTBD numbers in the program's outcome register, ``None`` if it declares none.
+
+    Reads the register named by ``program.registries.strategy_repo`` and
+    ``program.processes.outcomes.path``, plus the ``outcomes*.yaml`` files beside
+    it (delivered outcomes are kept apart and are still citable). Raises when a
+    register is declared and cannot be read.
+    """
+    platform = _load_platform(root)
+    program = platform.get("program") or {}
+    home_dir = os.environ.get("OTAMAN_STRATEGY_DIR", "").strip()
+    if not home_dir:
+        slug = (program.get("registries") or {}).get("strategy_repo")
+        if not slug:
+            return None
+        home_dir = str(root / _repo_entries(platform)[slug])
+    outcomes = (program.get("processes") or {}).get("outcomes") or {}
+    register = Path(home_dir).expanduser() / str(outcomes.get("path") or "outcomes.yaml")
+    ids: list[str] = []
+    for path in sorted({register, *register.parent.glob("outcomes*.yaml")}):
+        records = read_register_fast(path, missing_ok=False).data.get("outcomes") or []
+        ids.extend(str(r.get("id", "")) for r in records if isinstance(r, Mapping))
+    return _jtbd_numbers(ids)
+
+
+def _citation_findings(
+    proposal: Mapping[str, Any],
+    repos: set[str],
+    known_outcomes: set[str] | None,
+    program_root: Path | None,
+) -> list[LintFinding]:
+    """One finding per cited JTBD id that no registry entry declares."""
+    text = " ".join(_field_text(proposal.get(f)) for f in ("body", *CRITICAL_FIELDS))
+    cited = sorted({int(n) for n in _JTBD_CITATION.findall(text)})
+    if not cited:
+        return []
+    if known_outcomes is not None:
+        declared = _jtbd_numbers(known_outcomes)
+        # the outcome field already gets its own unresolved-outcome finding
+        own = _jtbd_numbers([_field_text(proposal.get("outcome"))])
+        cited = [n for n in cited if n not in own]
+    else:
+        root = program_root if program_root is not None else _program_of_cwd(repos)
+        if root is None:
+            return []
+        try:
+            from_register = _declared_jtbd(root)
+        except Exception as exc:  # noqa: BLE001 - say it was not checked, never pass it
+            return [
+                LintFinding(
+                    "citations-unchecked",
+                    "warn",
+                    "cited JTBD ids were not checked: the outcome register could "
+                    f"not be read ({type(exc).__name__})",
+                    "body",
+                )
+            ]
+        if from_register is None:
+            return []
+        declared = from_register
+    return [
+        LintFinding(
+            "unresolved-citation",
+            "error",
+            f"cited id JTBD-{n} resolves to no registry entry",
+            "body",
+        )
+        for n in cited
+        if n not in declared
+    ]
+
+
 def lint_proposal(
     proposal: Mapping[str, Any],
     *,
@@ -251,6 +376,7 @@ def lint_proposal(
     required_fields: Sequence[str] = DEFAULT_REQUIRED_FIELDS,
     known_outcomes: Iterable[str] | None = None,
     known_change_ids: Iterable[str] | None = None,
+    program_root: Path | None = None,
 ) -> LintResult:
     """Deterministically lint a proposal and emit a 0-100 score + findings (1.1).
 
@@ -261,7 +387,10 @@ def lint_proposal(
     2. **resolvable outcome / citations** — ``outcome`` matches the id shape and,
        when ``known_outcomes`` is given, resolves against it; a cited
        ``change_id``, when present and ``known_change_ids`` is given, must
-       resolve;
+       resolve. Every JTBD id cited in the text must resolve against
+       ``known_outcomes`` or, without it, the outcome register of the program at
+       ``program_root`` (default: the program around the working directory, used
+       only when it declares exactly ``platform_repos``);
     3. **secret scan** — the ``body`` is scanned by :func:`scan_secrets` (error
        per pattern hit — the CODE only, never the secret);
     4. **no placeholders** — TBD/TODO/FIXME/??? in any :data:`CRITICAL_FIELDS`
@@ -339,6 +468,8 @@ def lint_proposal(
                     "change_id",
                 )
             )
+
+    findings.extend(_citation_findings(proposal, repos, outcomes, program_root))
 
     # 3. secret scan on body
     for code in scan_secrets(_field_text(proposal.get("body"))):

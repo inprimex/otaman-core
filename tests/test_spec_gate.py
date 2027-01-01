@@ -508,3 +508,100 @@ class TestAffectedReposByIdentityNotPosition:
             platform_repos=frozenset({"otaman-core", "otaman-cli"}),
         )
         assert [f for f in result.findings if f.field == "affected_repos"] == []
+
+
+# --- side findings of the gate run 2027-01-01 ---------------------------------
+
+
+def _program(tmp_path, *, register=True, platform_extra=""):
+    root = tmp_path / "meta"
+    (root / ".agents" / "bus").mkdir(parents=True)
+    (root / "platform.yaml").write_text(
+        "project: trial\n"
+        "repos:\n"
+        "  - {name: app, path: ../app}\n"
+        "  - {name: trial-strategy, path: ../strategy}\n"
+        "program:\n"
+        "  registries: {strategy_repo: trial-strategy}\n" + platform_extra,
+        encoding="utf-8",
+    )
+    strategy = tmp_path / "strategy"
+    strategy.mkdir()
+    if register:
+        (strategy / "outcomes.yaml").write_text(
+            "outcomes:\n  - id: JTBD-1-first\n  - id: JTBD-99-102-a-range\n", encoding="utf-8"
+        )
+        (strategy / "outcomes-delivered.yaml").write_text(
+            "outcomes:\n  - id: JTBD-17-shipped\n", encoding="utf-8"
+        )
+    return root
+
+
+_TRIAL_REPOS = ["app", "trial-strategy"]
+
+
+def _lint_citing(text, **kw):
+    return lint_proposal(
+        _clean_proposal(affected_repos=["app"], outcome="JTBD-1", body=text),
+        platform_repos=_TRIAL_REPOS,
+        **kw,
+    )
+
+
+def _codes(result):
+    return [f.code for f in result.findings]
+
+
+class TestUnresolvableJtbdCitation:
+    def test_is_a_finding(self, tmp_path):
+        result = _lint_citing("see JTBD-9999, twice: JTBD-9999", program_root=_program(tmp_path))
+        assert _codes(result) == ["unresolved-citation"]
+        assert "JTBD-9999" in result.findings[0].message
+        assert result.score == 75
+
+    def test_declared_delivered_and_ranged_ids_resolve(self, tmp_path):
+        result = _lint_citing(
+            "JTBD-1, JTBD-1-first, JTBD-17, JTBD-99 and JTBD-102", program_root=_program(tmp_path)
+        )
+        assert result.findings == ()
+
+    def test_found_from_the_working_directory(self, tmp_path, monkeypatch):
+        """What `otaman propose` does: only the repo names are passed."""
+        monkeypatch.delenv("OTAMAN_ROOT")  # the suite pins it at a sandbox
+        monkeypatch.chdir(_program(tmp_path))
+        assert _codes(_lint_citing("see JTBD-9999")) == ["unresolved-citation"]
+
+    def test_working_directory_of_another_program_is_not_used(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("OTAMAN_ROOT")  # the suite pins it at a sandbox
+        monkeypatch.chdir(_program(tmp_path))
+        result = lint_proposal(
+            _clean_proposal(body="see JTBD-9999"), platform_repos=["otaman-core"]
+        )
+        assert result.findings == ()
+
+    def test_caller_supplied_outcomes_win(self):
+        result = _lint_citing("see JTBD-9999 and JTBD-1", known_outcomes=["JTBD-1"])
+        assert _codes(result) == ["unresolved-citation"]
+
+    def test_unreadable_register_is_said_not_passed(self, tmp_path):
+        result = _lint_citing("see JTBD-9999", program_root=_program(tmp_path, register=False))
+        assert _codes(result) == ["citations-unchecked"]
+
+
+class TestOneWordRepoInRouting:
+    @pytest.mark.parametrize(
+        "routing",
+        ["app (implementation - core-agent).", "The change lands in `app`.", "specs; then app."],
+    )
+    def test_is_recovered(self, routing):
+        result = lint_proposal(
+            _clean_proposal(affected_repos=[], routing=routing), platform_repos=["app", "dev"]
+        )
+        assert result.findings == ()
+
+    @pytest.mark.parametrize("routing", ["app-agent decides.", "see dev.example.org", "the apps"])
+    def test_a_name_inside_another_word_is_not_a_repo(self, routing):
+        result = lint_proposal(
+            _clean_proposal(affected_repos=[], routing=routing), platform_repos=["app", "dev"]
+        )
+        assert _codes(result) == ["missing-field"]
