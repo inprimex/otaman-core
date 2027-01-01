@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from otaman_core.program_context import (
+    AmbiguousProgramError,
     ProgramContextError,
     enumerate_programs,
     program_of_path,
@@ -144,3 +145,59 @@ def test_debris_without_marker_is_not_a_program(tmp_path):
     assert names == ["alpha"]  # debris excluded
     assert program_of_path(debris) is None  # cwd walk does not resolve debris to a program
     assert real.exists()
+
+
+# --- the same program name in two orgs ---------------------------------------
+
+
+def _twins(tmp_path):
+    return (
+        _make_program(tmp_path, "beta", "demo"),
+        _make_program(tmp_path, "alpha", "demo", state="archived"),
+        _make_program(tmp_path, "beta", "solo"),
+    )
+
+
+def test_ambiguous_name_is_refused_with_both_candidates(tmp_path):
+    beta, alpha, _ = _twins(tmp_path)
+    with pytest.raises(AmbiguousProgramError) as ei:
+        resolve_program(explicit="demo", workspace_root=tmp_path)
+    err = ei.value
+    assert isinstance(err, ProgramContextError)  # existing handlers still catch it
+    assert err.requested == "demo"
+    assert [(p.qualified_name, p.path) for p in err.programs] == [
+        ("alpha/demo", alpha),
+        ("beta/demo", beta),
+    ]
+    message = str(err)
+    assert f"alpha/demo  {alpha}  [archived]" in message
+    assert f"beta/demo  {beta}" in message
+    assert "<org>/<name>" in message
+
+
+def test_ambiguous_name_is_refused_even_from_inside_one_of_them(tmp_path):
+    beta, _, _ = _twins(tmp_path)
+    with pytest.raises(AmbiguousProgramError):
+        resolve_program(explicit="demo", cwd=beta, workspace_root=tmp_path)
+
+
+@pytest.mark.parametrize("org", ["alpha", "beta"])
+def test_org_qualified_name_selects_that_program(tmp_path, org):
+    _twins(tmp_path)
+    found = resolve_program(explicit=f"{org}/demo", workspace_root=tmp_path)
+    assert (found.org, found.name) == (org, "demo")
+
+
+def test_unique_bare_name_and_qualified_form_both_work(tmp_path):
+    _twins(tmp_path)
+    for explicit in ("solo", "beta/solo"):
+        assert resolve_program(explicit=explicit, workspace_root=tmp_path).name == "solo"
+
+
+@pytest.mark.parametrize("explicit", ["alpha/solo", "ghost/demo", "/demo", "demo/", "a/b/demo"])
+def test_wrong_qualified_name_is_an_ordinary_miss(tmp_path, explicit):
+    _twins(tmp_path)
+    with pytest.raises(ProgramContextError) as ei:
+        resolve_program(explicit=explicit, workspace_root=tmp_path)
+    assert not isinstance(ei.value, AmbiguousProgramError)
+    assert "no program named" in str(ei.value)
