@@ -465,6 +465,13 @@ def validate_message_content(
         elif revises == fm.get("id"):
             errors.append(f"revises names the request itself: {revises!r}")
 
+    # proposal-sensitivity-class 1.1: shape only; which classes exist is the
+    # program's question (otaman_core.sensitivity).
+    if msg_type == "spec-change-request" and "sensitivity" in fm:
+        value = fm["sensitivity"]
+        if not (isinstance(value, str) and value.strip()):
+            errors.append(f"sensitivity must be one class name, got {value!r}")
+
     # delivery-authorization-envelope 1.1: a decision-required must NAME the
     # decision it is asking for — a bare "I am blocked" with no decision, blocked
     # work, or unblock condition is the silent-freeze this type exists to replace.

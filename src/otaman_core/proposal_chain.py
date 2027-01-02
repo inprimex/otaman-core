@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from typing import Any
 
 from otaman_core.frontmatter import is_cc_copy, parse
 
@@ -66,13 +67,28 @@ def request_chain(root: Path, stem: str, *, proposer: str | None = None) -> list
     Every request in the chain must be from *proposer*, or, when none is given, from
     the sender of *stem*. Raises :class:`RevisionError`.
     """
+    return [name for name, _ in _follow(root, stem, proposer, same_proposer=True)]
+
+
+def revision_chain(root: Path, stem: str) -> list[tuple[str, dict[str, Any]]]:
+    """``(stem, front matter)`` of *stem* and every request it revises, newest first.
+
+    Unlike :func:`request_chain` the senders may differ: ``human`` may revise an
+    agent's request. For reading what a chain carries, not for counting sessions.
+    """
+    return _follow(root, stem, None, same_proposer=False)
+
+
+def _follow(
+    root: Path, stem: str, proposer: str | None, *, same_proposer: bool
+) -> list[tuple[str, dict[str, Any]]]:
     bus = _bus(Path(root))
-    chain: list[str] = []
+    chain: list[tuple[str, dict[str, Any]]] = []
     value: object = stem
     while True:
         if not (isinstance(value, str) and STEM_RE.fullmatch(value)):
             raise RevisionError(value, "is not a message stem")
-        if value in chain:
+        if any(value == name for name, _ in chain):
             raise RevisionError(value, "leads back to itself")
         path = _find(bus, value)
         if path is None:
@@ -87,11 +103,11 @@ def request_chain(root: Path, stem: str, *, proposer: str | None = None) -> list
             raise RevisionError(value, "is a CC copy, not the request itself")
         sender = str(front.get("from") or "").strip()
         proposer = proposer or sender
-        if not sender or sender != proposer:
+        if same_proposer and (not sender or sender != proposer):
             raise RevisionError(
                 value, f"is a request of {sender or 'nobody'}, not of {proposer or 'anybody'}"
             )
-        chain.append(value)
+        chain.append((value, front))
         if REVISES_FIELD not in front:
             return chain
         value = front[REVISES_FIELD]
@@ -114,4 +130,5 @@ __all__ = [
     "RevisionError",
     "first_request_stem",
     "request_chain",
+    "revision_chain",
 ]
