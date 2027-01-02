@@ -70,6 +70,19 @@ POLICIES: tuple[str, ...] = (
 #: takes a ``session:`` block (spec-proposal-constitutional-gate).
 SESSION_HOOK = "spec-proposal-critique"
 
+#: The hook of the critique of an authored requirement (critique-depth-by-mistake-level).
+REQUIREMENT_HOOK = "spec-requirement-critique"
+
+#: The two kinds of document a critic reads, and the hook each is set under.
+KIND_PROPOSAL = "proposal"
+KIND_REQUIREMENT = "requirement"
+KIND_HOOKS: Mapping[str, str] = {KIND_PROPOSAL: SESSION_HOOK, KIND_REQUIREMENT: REQUIREMENT_HOOK}
+
+#: Levels of mistake a critic may be asked for. 4 needs material no session is given.
+CRITIC_LEVELS: tuple[int, ...] = (1, 2, 3)
+DEFAULT_LEVELS: Mapping[str, int] = {KIND_PROPOSAL: 2, KIND_REQUIREMENT: 3}
+DEFAULT_MODELS: Mapping[str, str] = {KIND_PROPOSAL: "haiku", KIND_REQUIREMENT: "sonnet"}
+
 #: The model aliases ``session.model`` may name. ``inherit`` is not one: it would
 #: run whatever the harness defaults to.
 CRITIC_MODELS: tuple[str, ...] = ("fable", "opus", "sonnet", "haiku")
@@ -80,7 +93,7 @@ DEFAULT_MAX_SESSIONS = 4
 
 @dataclass(frozen=True)
 class SessionSettings:
-    """``hooks.spec-proposal-critique.session``: may the platform start critics?
+    """A hook's ``session:`` block: may the platform start critics of this kind?
 
     :attr:`on` is true only when ``auto-start`` is the boolean ``true`` and no value
     in the block is wrong. A wrong value is named in :attr:`problems`; it does not
@@ -91,7 +104,10 @@ class SessionSettings:
     model: str = DEFAULT_CRITIC_MODEL
     max_passes: int = DEFAULT_MAX_PASSES
     #: Sessions per proposal, all passes together; 0 is no limit.
+    #: Proposal critics only; a requirement is bounded by :attr:`max_passes`.
     max_sessions: int = DEFAULT_MAX_SESSIONS
+    level: int = DEFAULT_LEVELS[KIND_PROPOSAL]
+    kind: str = KIND_PROPOSAL
     problems: tuple[str, ...] = ()
 
     @property
@@ -103,35 +119,56 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def parse_session_settings(block: Any) -> SessionSettings:
+def default_session_settings(kind: str, problems: tuple[str, ...] = ()) -> SessionSettings:
+    """The settings of *kind* when no block says otherwise: off."""
+    return SessionSettings(
+        model=DEFAULT_MODELS[kind], level=DEFAULT_LEVELS[kind], kind=kind, problems=problems
+    )
+
+
+def parse_session_settings(block: Any, kind: str = KIND_PROPOSAL) -> SessionSettings:
     """Read a ``session:`` block. Never raises: whatever is wrong turns it off."""
-    where = f"hooks.{SESSION_HOOK}.session"
+    where = f"hooks.{KIND_HOOKS[kind]}.session"
+
+    def off(*problems: str) -> SessionSettings:
+        return default_session_settings(kind, problems)
+
     if not isinstance(block, Mapping):
-        return SessionSettings(problems=(f"{where} must be a mapping, got {block!r}",))
+        return off(f"{where} must be a mapping, got {block!r}")
+    known = {"auto-start", "model", "level", "max-passes"}
+    if kind == KIND_PROPOSAL:
+        known.add("max-sessions")
     problems: list[str] = []
-    stray = set(block) - {"auto-start", "model", "max-passes", "max-sessions"}
-    if stray:
+    if stray := set(block) - known:
         problems.append(f"{where}: unknown key(s) {sorted(map(str, stray))!r}")
     auto_start = block.get("auto-start", False)
     if not isinstance(auto_start, bool):
         problems.append(f"{where}.auto-start must be true or false, got {auto_start!r}")
-    model = block.get("model", DEFAULT_CRITIC_MODEL)
+    model = block.get("model", DEFAULT_MODELS[kind])
     if model not in CRITIC_MODELS:
         problems.append(
             f"{where}.model: unknown model {model!r}; one of {', '.join(CRITIC_MODELS)}"
         )
+    level = block.get("level", DEFAULT_LEVELS[kind])
+    if not (_is_int(level) and level in CRITIC_LEVELS):
+        problems.append(f"{where}.level must be 1, 2 or 3, got {level!r}")
     max_passes = block.get("max-passes", DEFAULT_MAX_PASSES)
     if not (_is_int(max_passes) and max_passes in (1, 2)):
         problems.append(f"{where}.max-passes must be 1 or 2, got {max_passes!r}")
     max_sessions = block.get("max-sessions", DEFAULT_MAX_SESSIONS)
-    if not (_is_int(max_sessions) and max_sessions >= 0):
+    if kind == KIND_PROPOSAL and not (_is_int(max_sessions) and max_sessions >= 0):
         problems.append(
             f"{where}.max-sessions must be a whole number, 0 for no limit, got {max_sessions!r}"
         )
     if problems:
-        return SessionSettings(problems=tuple(problems))
+        return off(*problems)
     return SessionSettings(
-        auto_start=auto_start, model=model, max_passes=max_passes, max_sessions=max_sessions
+        auto_start=auto_start,
+        model=model,
+        max_passes=max_passes,
+        max_sessions=max_sessions,
+        level=level,
+        kind=kind,
     )
 
 
@@ -160,7 +197,7 @@ class HookPolicy:
     fallback: str | None = None
     sensitivity_overrides: Mapping[str, str] = field(default_factory=dict)
     target_role: str | None = None
-    #: Set only on :data:`SESSION_HOOK` when it has a ``session:`` block.
+    #: Set only on the critique hooks, when they have a ``session:`` block.
     session: SessionSettings | None = None
 
 
@@ -180,6 +217,8 @@ class VerificationGatesConfig:
     clearances: dict[str, tuple[str, ...]] = field(default_factory=dict)
     hooks: dict[str, HookPolicy] = field(default_factory=dict)
     roles: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    #: Why :data:`REQUIREMENT_HOOK` was left out of :attr:`hooks`, if it was.
+    requirement_problem: str | None = None
 
     def cleared_for(self, sensitivity: str) -> frozenset[str]:
         """Agents that declare clearance for *sensitivity*."""
@@ -253,6 +292,77 @@ def _check_policy(name: Any, where: str) -> str:
     return name
 
 
+def _parse_hook(hook: str, raw: Any) -> HookPolicy:
+    if not isinstance(raw, Mapping):
+        raise VerificationGatesError(f"hooks.{hook} must be a mapping")
+    known = {"primary", "fallback", "sensitivity-overrides", "target-role"}
+    if hook in KIND_HOOKS.values():
+        known.add("session")
+    stray = set(raw) - known
+    if stray:
+        raise VerificationGatesError(f"hooks.{hook}: unknown key(s) {sorted(stray)!r}")
+    if "primary" not in raw:
+        raise VerificationGatesError(f"hooks.{hook}: primary is required")
+    primary = _check_policy(raw["primary"], f"hooks.{hook}.primary")
+    fallback = None
+    if raw.get("fallback") is not None:
+        fallback = _check_policy(raw["fallback"], f"hooks.{hook}.fallback")
+    overrides: dict[str, str] = {}
+    raw_over = raw.get("sensitivity-overrides", {})
+    if not isinstance(raw_over, Mapping):
+        raise VerificationGatesError(f"hooks.{hook}.sensitivity-overrides must be a mapping")
+    for sens, pol in raw_over.items():
+        overrides[sens] = _check_policy(pol, f"hooks.{hook}.sensitivity-overrides.{sens}")
+    kind = KIND_REQUIREMENT if hook == REQUIREMENT_HOOK else KIND_PROPOSAL
+    target_role = raw.get("target-role")
+    if target_role is not None and not (isinstance(target_role, str) and target_role.strip()):
+        raise VerificationGatesError(f"hooks.{hook}.target-role must be a non-empty string")
+    return HookPolicy(
+        hook=hook,
+        primary=primary,
+        fallback=fallback,
+        sensitivity_overrides=overrides,
+        target_role=target_role,
+        session=(parse_session_settings(raw["session"], kind) if "session" in raw else None),
+    )
+
+
+def _check_complete(hook: str, hp: HookPolicy, has_roles: bool) -> None:
+    # Configuration-completeness (csp 1.4): every hook's primary/fallback pairing must be
+    # able to select a critic for the fleet's most common proposal shape — a single-repo
+    # proposal by the repo's own owner. Under the D4 exclusion invariant the proposer is
+    # removed, so ``stakeholder-affected`` (which only ever names repo owners) empties, and
+    # ``consumer-chain`` / ``sensitivity-scoped`` depend on runtime context, not config.
+    # The one policy that can name an INDEPENDENT critic from configuration alone is
+    # ``role-based`` with a declared roles table. A pairing that lacks it cannot select for
+    # that shape and is refused at parse time, naming the pairing (measured 2026-10-03: no
+    # fallback restored the shape; role-based read context fields no file declared).
+    pairing = [hp.primary] + ([hp.fallback] if hp.fallback is not None else [])
+    pairing_str = "/".join(pairing)
+    if "role-based" not in pairing:
+        raise VerificationGatesError(
+            f"hooks.{hook}: the primary/fallback pairing ({pairing_str}) cannot select a "
+            "critic for a single-repo proposal by its own owner — the proposer is excluded "
+            "(D4) and only role-based resolves an independent critic from config alone; "
+            "add role-based as primary or fallback"
+        )
+    if not has_roles:
+        raise VerificationGatesError(
+            f"hooks.{hook}: role-based ({pairing_str}) needs a roles table, but none is "
+            "declared — add a top-level roles: (agent -> roles) so role-based resolves "
+            "from configuration alone"
+        )
+    # target_role is the other role-based input the parse can see (csp 1.6): a hook
+    # naming role-based with no declared target-role would could-not-evaluate on every
+    # call, so refuse it here the same way a missing roles table is refused.
+    if hp.target_role is None:
+        raise VerificationGatesError(
+            f"hooks.{hook}: role-based ({pairing_str}) needs a target-role, but none is "
+            "declared — add target-role: to the hook so role-based resolves from config "
+            "(not per dispatcher)"
+        )
+
+
 def parse_verification_gates(data: Any) -> VerificationGatesConfig:
     """Parse and validate ``verification-gates.yaml`` (``None``/absent -> empty).
 
@@ -299,76 +409,22 @@ def parse_verification_gates(data: Any) -> VerificationGatesConfig:
     raw_hooks = data.get("hooks", {})
     if not isinstance(raw_hooks, Mapping):
         raise VerificationGatesError("hooks must be a mapping")
+    requirement_problem = None
     for hook, raw in raw_hooks.items():
-        if not isinstance(raw, Mapping):
-            raise VerificationGatesError(f"hooks.{hook} must be a mapping")
-        known = {"primary", "fallback", "sensitivity-overrides", "target-role"}
-        if hook == SESSION_HOOK:
-            known.add("session")
-        stray = set(raw) - known
-        if stray:
-            raise VerificationGatesError(f"hooks.{hook}: unknown key(s) {sorted(stray)!r}")
-        if "primary" not in raw:
-            raise VerificationGatesError(f"hooks.{hook}: primary is required")
-        primary = _check_policy(raw["primary"], f"hooks.{hook}.primary")
-        fallback = None
-        if raw.get("fallback") is not None:
-            fallback = _check_policy(raw["fallback"], f"hooks.{hook}.fallback")
-        overrides: dict[str, str] = {}
-        raw_over = raw.get("sensitivity-overrides", {})
-        if not isinstance(raw_over, Mapping):
-            raise VerificationGatesError(f"hooks.{hook}.sensitivity-overrides must be a mapping")
-        for sens, pol in raw_over.items():
-            overrides[sens] = _check_policy(pol, f"hooks.{hook}.sensitivity-overrides.{sens}")
-        target_role = raw.get("target-role")
-        if target_role is not None and not (isinstance(target_role, str) and target_role.strip()):
-            raise VerificationGatesError(f"hooks.{hook}.target-role must be a non-empty string")
-        hooks[hook] = HookPolicy(
-            hook=hook,
-            primary=primary,
-            fallback=fallback,
-            sensitivity_overrides=overrides,
-            target_role=target_role,
-            session=parse_session_settings(raw["session"]) if "session" in raw else None,
-        )
+        try:
+            hp = _parse_hook(hook, raw)
+            _check_complete(hook, hp, bool(roles))
+        except VerificationGatesError as exc:
+            # the newer hook must not stop the gates that do not use it
+            if hook != REQUIREMENT_HOOK:
+                raise
+            requirement_problem = str(exc)
+            continue
+        hooks[hook] = hp
 
-    # Configuration-completeness (csp 1.4): every hook's primary/fallback pairing must be
-    # able to select a critic for the fleet's most common proposal shape — a single-repo
-    # proposal by the repo's own owner. Under the D4 exclusion invariant the proposer is
-    # removed, so ``stakeholder-affected`` (which only ever names repo owners) empties, and
-    # ``consumer-chain`` / ``sensitivity-scoped`` depend on runtime context, not config.
-    # The one policy that can name an INDEPENDENT critic from configuration alone is
-    # ``role-based`` with a declared roles table. A pairing that lacks it cannot select for
-    # that shape and is refused at parse time, naming the pairing (measured 2026-10-03: no
-    # fallback restored the shape; role-based read context fields no file declared).
-    has_roles = bool(roles)
-    for hook, hp in hooks.items():
-        pairing = [hp.primary] + ([hp.fallback] if hp.fallback is not None else [])
-        pairing_str = "/".join(pairing)
-        if "role-based" not in pairing:
-            raise VerificationGatesError(
-                f"hooks.{hook}: the primary/fallback pairing ({pairing_str}) cannot select a "
-                "critic for a single-repo proposal by its own owner — the proposer is excluded "
-                "(D4) and only role-based resolves an independent critic from config alone; "
-                "add role-based as primary or fallback"
-            )
-        if not has_roles:
-            raise VerificationGatesError(
-                f"hooks.{hook}: role-based ({pairing_str}) needs a roles table, but none is "
-                "declared — add a top-level roles: (agent -> roles) so role-based resolves "
-                "from configuration alone"
-            )
-        # target_role is the other role-based input the parse can see (csp 1.6): a hook
-        # naming role-based with no declared target-role would could-not-evaluate on every
-        # call, so refuse it here the same way a missing roles table is refused.
-        if hp.target_role is None:
-            raise VerificationGatesError(
-                f"hooks.{hook}: role-based ({pairing_str}) needs a target-role, but none is "
-                "declared — add target-role: to the hook so role-based resolves from config "
-                "(not per dispatcher)"
-            )
-
-    return VerificationGatesConfig(clearances=clearances, hooks=hooks, roles=roles)
+    return VerificationGatesConfig(
+        clearances=clearances, hooks=hooks, roles=roles, requirement_problem=requirement_problem
+    )
 
 
 def _run_policy(
@@ -497,7 +553,15 @@ def select_critics(
 
 
 __all__ = [
+    "CRITIC_LEVELS",
     "CRITIC_MODELS",
+    "DEFAULT_LEVELS",
+    "DEFAULT_MODELS",
+    "KIND_HOOKS",
+    "KIND_PROPOSAL",
+    "KIND_REQUIREMENT",
+    "REQUIREMENT_HOOK",
+    "default_session_settings",
     "DEFAULT_CRITIC_MODEL",
     "DEFAULT_MAX_PASSES",
     "DEFAULT_MAX_SESSIONS",

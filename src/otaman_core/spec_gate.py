@@ -591,6 +591,11 @@ class CriticCost:
     outcome: str | None = None
     #: The id of the session the runner started.
     session: str | None = None
+    #: ``proposal`` or ``requirement``; a line from before this field is a proposal's.
+    kind: str = "proposal"
+    level: int | None = None
+    #: A requirement session only: the digest of the documents it read.
+    text: str | None = None
 
 
 #: How a started critic session ended.
@@ -610,6 +615,9 @@ def record_critic_cost(
     model: str | None = None,
     outcome: str | None = None,
     session: str | None = None,
+    kind: str = "proposal",
+    level: int | None = None,
+    text: str | None = None,
 ) -> CriticCost:
     """Build a :class:`CriticCost` for one critic invocation (1.4).
 
@@ -627,6 +635,10 @@ def record_critic_cost(
     for number in (input_tokens, output_tokens, usd):
         if number is not None and not (math.isfinite(number) and number >= 0):
             raise ValueError("token counts and usd must be non-negative, or None if unknown")
+    if kind not in ("proposal", "requirement"):
+        raise ValueError(f"kind must be proposal or requirement, got {kind!r}")
+    if level is not None and level not in (1, 2, 3):
+        raise ValueError(f"level must be 1, 2 or 3, got {level!r}")
     if outcome is not None and outcome not in CRITIC_OUTCOMES:
         raise ValueError(f"outcome must be one of {', '.join(CRITIC_OUTCOMES)}, got {outcome!r}")
     return CriticCost(
@@ -641,6 +653,9 @@ def record_critic_cost(
         model=model,
         outcome=outcome,
         session=session,
+        kind=kind,
+        level=level,
+        text=text,
     )
 
 
