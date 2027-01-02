@@ -20,11 +20,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from otaman_core.human_roster import HumanRosterEntry
+from otaman_core.outcome_link import outcome_lacks, outcome_ref, read_outcomes, register_files
 
 # ---------------------------------------------------------------------------
 # 1.1 — Stage model
@@ -418,21 +419,120 @@ def _decide(gate: str, policy: SpecPolicy, violations: list[str]) -> GateDecisio
     )
 
 
-def _outcome_violation(
+#: The first stage at which a change must carry its outcome id.
+OUTCOME_REQUIRED_STAGE = "authored"
+
+
+@dataclass(frozen=True)
+class OutcomeCheck:
+    """What the outcome-link check says about one change.
+
+    ``status``: ``skipped`` (the check does not apply), ``ok``, ``missing``,
+    ``unknown`` (an id the register does not hold), ``not-ready`` or
+    ``not-checked``. Only ``missing`` and ``unknown`` refuse (:attr:`refuses`).
+    """
+
+    status: str
+    message: str = ""
+    outcome_id: str | None = None
+    disagreement: str | None = None
+
+    @property
+    def refuses(self) -> bool:
+        return self.status in ("missing", "unknown")
+
+    @property
+    def notices(self) -> tuple[str, ...]:
+        """What a surface reports without refusing."""
+        said = (self.message,) if self.status in ("not-ready", "not-checked") else ()
+        return (*said, self.disagreement) if self.disagreement else said
+
+
+def check_outcome_link(
     change: Mapping[str, Any],
     *,
+    program_root: Path | None = None,
+    jtbd_enabled: bool = False,
+) -> OutcomeCheck:
+    """The outcome link of *change*, as the gates and ``doctor`` see it.
+
+    With *program_root* (the otaman folder) the program decides: the check applies
+    when it declares an outcome register. Without it, only *jtbd_enabled* turns the
+    check on (a CI job that has no program), and the register is not checked.
+    Research changes and changes before ``authored`` are skipped.
+    """
+    stage = change.get("stage")
+    if is_research(change) or stage not in STAGES:
+        return OutcomeCheck("skipped")
+    if stage_index(str(stage)) < stage_index(OUTCOME_REQUIRED_STAGE):
+        return OutcomeCheck("skipped")
+    files: list[Path] | None = None
+    unlocated = ""
+    if program_root is not None:
+        try:
+            files = register_files(Path(program_root))
+        except Exception as exc:  # noqa: BLE001 - say it was not checked
+            unlocated = f"{type(exc).__name__}: {exc}"
+        else:
+            if files is None:
+                return OutcomeCheck("skipped")  # no register: the program is untaxed
+    elif not jtbd_enabled:
+        return OutcomeCheck("skipped")
+
+    ref = outcome_ref(change)
+
+    def result(status: str, message: str = "") -> OutcomeCheck:
+        return OutcomeCheck(status, message, ref.outcome_id, ref.disagreement)
+
+    if unlocated and not jtbd_enabled:
+        # platform.yaml or the register's place is unreadable: whether the program
+        # has a register is unknown, so nothing is refused on it
+        return result("not-checked", f"outcome link not checked: {unlocated}")
+    if ref.outcome_id is None:
+        return result(
+            "missing",
+            "missing outcome-id (required from stage authored on in a program "
+            "with an outcome register)",
+        )
+    if files is None:
+        why = unlocated or "no register here"
+        return result("not-checked", f"outcome {ref.outcome_id!r}: register not checked ({why})")
+    records, problems = read_outcomes(files)
+    found = [r for r in records if str(r.get("id", "")) == ref.outcome_id]
+    if not found:
+        if problems:
+            return result(
+                "not-checked",
+                f"outcome {ref.outcome_id!r}: register not checked ({'; '.join(problems)})",
+            )
+        return result("unknown", f"outcome-id {ref.outcome_id!r} is not in the outcome register")
+    lacks = [outcome_lacks(r) for r in found]
+    if all(lacks):  # any one record that satisfies the link is enough
+        return result("not-ready", f"outcome {ref.outcome_id!r} {lacks[0]}")
+    return result("ok")
+
+
+def _with_outcome(
+    gate: str,
+    policy: SpecPolicy,
+    violations: list[str],
+    change: Mapping[str, Any],
+    *,
+    program_root: Path | None,
     jtbd_enabled: bool,
-    outcome_ok: bool | None,
-) -> str | None:
-    """The outcome-link violation, if any (D6). Skipped when JTBD is disabled."""
-    if not jtbd_enabled:
-        return None  # a program without the registries is untaxed
-    outcome = change.get("outcome")
-    if not (isinstance(outcome, str) and outcome.strip()):
-        return "missing outcome link (outcome: <id> required when JTBD support is enabled)"
-    if outcome_ok is False:
-        return f"outcome {outcome!r} is not Approved with a chosen solution"
-    return None
+    outcome_ok: bool | None = None,
+) -> GateDecision:
+    check = check_outcome_link(change, program_root=program_root, jtbd_enabled=jtbd_enabled)
+    if check.refuses:
+        violations = [*violations, check.message]
+    elif program_root is None and outcome_ok is False and check.status != "skipped":
+        # a caller without a program that looked the outcome up itself
+        violations = [
+            *violations,
+            f"outcome {check.outcome_id!r} is not Approved with a chosen solution",
+        ]
+    decision = _decide(gate, policy, violations)
+    return replace(decision, notices=(*decision.notices, *check.notices))
 
 
 def check_merge_gate(
@@ -442,6 +542,7 @@ def check_merge_gate(
     has_capability_delta: bool = True,
     jtbd_enabled: bool = False,
     outcome_ok: bool | None = None,
+    program_root: Path | None = None,
 ) -> GateDecision:
     """Merge-path gate: a delta-bearing change needs the HONORED field for its phase.
 
@@ -456,8 +557,8 @@ def check_merge_gate(
     - **at/after spec-approved**: ``approved_by`` — the spec-approve attestation.
 
     So merge acceptance = (stage < spec-approved AND ``scr_approved_by``) OR
-    (stage >= spec-approved AND ``approved_by``). When JTBD support is enabled an
-    Approved ``outcome`` is also required (D6).
+    (stage >= spec-approved AND ``approved_by``). The outcome link is checked too
+    (:func:`check_outcome_link`); pass *program_root* and the program decides.
 
     The two DISAGREEMENT directions are data-integrity faults, not normal states, so
     they refuse HARD regardless of enforcement mode (nss — never silently reconciled):
@@ -466,8 +567,19 @@ def check_merge_gate(
     MISSING (stage advanced without attestation). The honored field simply absent for
     the phase is the normal not-yet-authorized state — the enforcement mode decides.
     """
-    if is_research(change) or not has_capability_delta:
+    if is_research(change):
         return GateDecision(gate="merge", allowed=True, mode=policy.enforcement)
+    if not has_capability_delta:
+        # no approval to honor, but the outcome link is asked of any non-research change
+        return _with_outcome(
+            "merge",
+            policy,
+            [],
+            change,
+            program_root=program_root,
+            jtbd_enabled=jtbd_enabled,
+            outcome_ok=outcome_ok,
+        )
     approval_present = has_approval(change)
     stage_ok = spec_approved_reached(change)
 
@@ -500,10 +612,15 @@ def check_merge_gate(
                 "not authorized to merge (authoring needs scr_approved_by; "
                 "spec-approved needs approved_by)"
             )
-    outcome_v = _outcome_violation(change, jtbd_enabled=jtbd_enabled, outcome_ok=outcome_ok)
-    if outcome_v:
-        violations.append(outcome_v)
-    return _decide("merge", policy, violations)
+    return _with_outcome(
+        "merge",
+        policy,
+        violations,
+        change,
+        program_root=program_root,
+        jtbd_enabled=jtbd_enabled,
+        outcome_ok=outcome_ok,
+    )
 
 
 #: The surfaces a human attestation can be made through (task 1.4). Exposed as a
@@ -606,6 +723,9 @@ def _ratifier_from_marker(approved_by: Any) -> str | None:
 def check_dispatch_gate(
     change: Mapping[str, Any],
     policy: SpecPolicy,
+    *,
+    jtbd_enabled: bool = False,
+    program_root: Path | None = None,
 ) -> GateDecision:
     """Dispatch-time gate: refuse dispatch before ``spec-approved`` (D5).
 
@@ -636,10 +756,23 @@ def check_dispatch_gate(
             )
         else:
             violations.append("not spec-approved (authored artifacts lack a HITL approval)")
-    return _decide("dispatch", policy, violations)
+    return _with_outcome(
+        "dispatch",
+        policy,
+        violations,
+        change,
+        program_root=program_root,
+        jtbd_enabled=jtbd_enabled,
+    )
 
 
-def check_dispatch_gate_at(path: Path, policy: SpecPolicy) -> GateDecision:
+def check_dispatch_gate_at(
+    path: Path,
+    policy: SpecPolicy,
+    *,
+    jtbd_enabled: bool = False,
+    program_root: Path | None = None,
+) -> GateDecision:
     """Dispatch gate that reads the change's ``.openspec.yaml`` from *path* itself.
 
     The parsed-mapping form (:func:`check_dispatch_gate`) cannot tell an absent
@@ -668,7 +801,9 @@ def check_dispatch_gate_at(path: Path, policy: SpecPolicy) -> GateDecision:
                 "refusing dispatch (fail closed)",
             ),
         )
-    return check_dispatch_gate(read_openspec(path), policy)
+    return check_dispatch_gate(
+        read_openspec(path), policy, jtbd_enabled=jtbd_enabled, program_root=program_root
+    )
 
 
 def check_archive_gate(
@@ -676,18 +811,27 @@ def check_archive_gate(
     policy: SpecPolicy,
     *,
     has_capability_delta: bool = True,
+    jtbd_enabled: bool = False,
+    program_root: Path | None = None,
 ) -> GateDecision:
     """Archive-time gate: a delta-bearing change must have been approved (D2/Q6).
 
     Prevents archiving an unapproved reversed-lifecycle change. Research-stage
     and delta-free changes pass. Otherwise ``approved_by`` must be present.
     """
-    if is_research(change) or not has_capability_delta:
+    if is_research(change):
         return GateDecision(gate="archive", allowed=True, mode=policy.enforcement)
     violations: list[str] = []
-    if not has_approval(change):
+    if has_capability_delta and not has_approval(change):
         violations.append("archiving an unapproved change (approved_by missing)")
-    return _decide("archive", policy, violations)
+    return _with_outcome(
+        "archive",
+        policy,
+        violations,
+        change,
+        program_root=program_root,
+        jtbd_enabled=jtbd_enabled,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -952,6 +1096,9 @@ def apply_auto_archive(change_dict: dict[str, Any]) -> dict[str, Any]:
 
 
 __all__ = [
+    "OUTCOME_REQUIRED_STAGE",
+    "OutcomeCheck",
+    "check_outcome_link",
     "CTO_ROLE",
     "DEFAULT_DELIVERY",
     "DEFAULT_ENFORCEMENT",

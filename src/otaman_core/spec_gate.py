@@ -17,7 +17,6 @@ per-critic-invocation cost telemetry that rides the platform usage plumbing (D6)
 from __future__ import annotations
 
 import math
-import os
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -26,8 +25,14 @@ from typing import Any
 
 from otaman_core._resolve import find_maestro_root
 from otaman_core.citations import check_citations
-from otaman_core.registry_access import read_register_fast
+from otaman_core.outcome_link import (
+    OUTCOME_ID_RE,
+    outcome_ref,
+    read_outcomes,
+    register_files,
+)
 from otaman_core.scr_template import SECTION_KEYS, section_bodies
+from otaman_core.spec_lifecycle import OUTCOME_REQUIRED_STAGE, STAGES, stage_index
 
 # ---------------------------------------------------------------------------
 # 1.1 — deterministic lint + 0-100 score
@@ -145,11 +150,15 @@ def proposal_from_scr(
     # scanned (cli #253: scan ran on "" for every SCR since it shipped).
     mapping["body"] = scr_body
     if openspec is not None:
-        # the ID lives in outcome-id; outcome holds prose (measured 0/71 ids in
-        # outcome on the live corpus, cli #253). Prefer the id key, fall back to
-        # outcome only if no outcome-id is present.
-        outcome = openspec.get("outcome-id") or openspec.get("outcome")
-        mapping["outcome"] = outcome if outcome is not None else ""
+        # one reading of the link, shared with the gates (outcome-id 1.1)
+        ref = outcome_ref(openspec)
+        mapping["outcome"] = ref.outcome_id or ""
+        if ref.disagreement:
+            mapping["outcome_disagreement"] = ref.disagreement
+        if openspec.get("stage"):
+            mapping["stage"] = openspec["stage"]
+    else:
+        mapping["stage"] = "proposed"  # a request with no change file yet
     mapping["affected_repos"] = _repos_from_routing(
         mapping.get("routing", "") or "",
         known_repos=frozenset(known_repos) if known_repos is not None else None,
@@ -162,12 +171,6 @@ _DEDUCTION = {"error": 25, "warn": 10}
 
 #: Placeholder tokens forbidden in critical fields.
 _PLACEHOLDER = re.compile(r"\b(TBD|TODO|FIXME|XXX)\b|\?\?\?", re.IGNORECASE)
-
-#: An outcome/JTBD id shape. The registry writes ``id-then-slug``
-#: (``JTBD-118-interactive-spec-editing``, ``JTBD-1-one-owner-agent-per-repo``), so a
-#: trailing ``-<slug>`` is accepted — still rejecting prose (which carries spaces) and
-#: still accepting ``JTBD-57`` / ``JTBD-99-102`` (cli #253).
-_OUTCOME_ID = re.compile(r"^[A-Za-z]+-\d+(?:-[A-Za-z0-9-]+)?$")
 
 #: gitleaks-lite: high-confidence secret patterns scanned on the body. Deliberately
 #: conservative — the goal is catching a pasted credential, not full DLP.
@@ -350,26 +353,16 @@ def _program_of_cwd(repos: set[str]) -> Path | None:
 def _declared_jtbd(root: Path) -> set[int] | None:
     """JTBD numbers in the program's outcome register, ``None`` if it declares none.
 
-    Reads the register named by ``program.registries.strategy_repo`` and
-    ``program.processes.outcomes.path``, plus the ``outcomes*.yaml`` files beside
-    it (delivered outcomes are kept apart and are still citable). Raises when a
-    register is declared and cannot be read.
+    Delivered outcomes are kept apart and are still citable. Raises when a register
+    is declared and cannot be read.
     """
-    platform = _load_platform(root)
-    program = platform.get("program") or {}
-    home_dir = os.environ.get("OTAMAN_STRATEGY_DIR", "").strip()
-    if not home_dir:
-        slug = (program.get("registries") or {}).get("strategy_repo")
-        if not slug:
-            return None
-        home_dir = str(root / _repo_entries(platform)[slug])
-    outcomes = (program.get("processes") or {}).get("outcomes") or {}
-    register = Path(home_dir).expanduser() / str(outcomes.get("path") or "outcomes.yaml")
-    ids: list[str] = []
-    for path in sorted({register, *register.parent.glob("outcomes*.yaml")}):
-        records = read_register_fast(path, missing_ok=False).data.get("outcomes") or []
-        ids.extend(str(r.get("id", "")) for r in records if isinstance(r, Mapping))
-    return _jtbd_numbers(ids)
+    files = register_files(root)
+    if files is None:
+        return None
+    records, problems = read_outcomes(files)
+    if problems:
+        raise ValueError("; ".join(problems))
+    return _jtbd_numbers(str(r.get("id", "")) for r in records)
 
 
 def _citation_findings(
@@ -484,14 +477,21 @@ def lint_proposal(
             proposal = {**proposal, "affected_repos": recovered}
 
     # 1. front-matter schema
+    # an outcome is assigned when a change is authored: none is asked for before
+    stage = proposal.get("stage")
+    early = stage in STAGES and stage_index(str(stage)) < stage_index(OUTCOME_REQUIRED_STAGE)
     for f in required_fields:
+        if f == "outcome" and early:
+            continue
         if _is_empty(proposal.get(f)):
             findings.append(LintFinding("missing-field", "error", _missing_field_detail(f), f))
 
     # 2. resolvable outcome + citations
+    if disagreement := proposal.get("outcome_disagreement"):
+        findings.append(LintFinding("outcome-disagreement", "info", str(disagreement), "outcome"))
     outcome = proposal.get("outcome")
     if isinstance(outcome, str) and outcome.strip():
-        if not _OUTCOME_ID.match(outcome.strip()):
+        if not OUTCOME_ID_RE.fullmatch(outcome.strip()):
             findings.append(
                 LintFinding(
                     "malformed-outcome",
