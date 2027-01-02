@@ -22,6 +22,10 @@ The life of one session:
 A line left without an outcome (a caller that died) still counts: nobody knows that
 its session did not run.
 
+A requirement session (``kind="requirement"``) is counted per change instead: one
+session a pass, at most ``max-passes`` over all its texts, none for a text already
+read. See :func:`reserve_session`.
+
 Every doubt means no: a file that is absent or unreadable, a value that is not what
 it must be, a record that cannot be read, a lock that cannot be taken.
 """
@@ -35,16 +39,27 @@ import time
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from otaman_core.proposal_chain import RevisionError, request_chain
+from otaman_core.change_documents import (
+    change_sensitivity,
+    documents_digest,
+    request_stems,
+    requirement_documents,
+)
+from otaman_core.proposal_chain import RevisionError, request_chain, revision_chain
+from otaman_core.sensitivity import SensitivityError
 from otaman_core.spec_gate import CriticCost, record_critic_cost
+from otaman_core.spec_lifecycle import is_research, openspec_is_unreadable, read_openspec
 from otaman_core.verification_gates import (
-    SESSION_HOOK,
+    KIND_HOOKS,
+    KIND_PROPOSAL,
+    KIND_REQUIREMENT,
     SessionSettings,
+    default_session_settings,
     parse_verification_gates,
 )
 
@@ -81,6 +96,11 @@ SESSION_LIMIT = "session-limit"
 ALREADY_STARTED = "already-started"  # this critic had this pass; no retry
 NO_RECORD = "no-record"  # the count cannot be read or written
 BAD_REFERENCE = "bad-reference"  # the request or what it revises cannot be followed
+# requirement sessions only
+NOT_AUTHORED = "not-authored"  # not at stage authored, or research
+NOT_ELIGIBLE = "not-eligible"  # this critic may not read it, or nobody can tell
+NO_DOCUMENTS = "no-documents"  # nothing to read, or a document cannot be read
+SAME_TEXT = "same-text"  # these documents already had a session
 
 _LOCK_SECONDS = 10.0
 
@@ -99,8 +119,13 @@ class SessionDecision:
     model: str | None = None
     #: From :func:`reserve_session` when allowed: hand it to finish or release.
     reservation: str | None = None
-    #: The first request's stem, which the session counts under.
+    #: The first request's stem, or the change, which the session counts under.
     proposal: str | None = None
+    #: The level of mistake to ask the critic for.
+    level: int | None = None
+    pass_index: int | None = None
+    #: A requirement session: the digest to write in the result's ``text``.
+    text: str | None = None
 
 
 def _unique_key_loader() -> Any:
@@ -123,8 +148,8 @@ def _unique_key_loader() -> Any:
     return Loader
 
 
-def load_session_settings(root: Path) -> SessionSettings:
-    """The program's settings. Off when absent; off and named when unreadable."""
+def load_session_settings(root: Path, *, kind: str = KIND_PROPOSAL) -> SessionSettings:
+    """The program's settings for *kind*. Off when absent; off and named when unreadable."""
     import yaml
 
     path = Path(root) / GATES_FILE
@@ -132,11 +157,15 @@ def load_session_settings(root: Path) -> SessionSettings:
         text = path.read_text(encoding="utf-8")
         config = parse_verification_gates(yaml.load(text, Loader=_unique_key_loader()))
     except FileNotFoundError:
-        return SessionSettings()
+        return default_session_settings(kind)
     except Exception as exc:  # noqa: BLE001 - whatever fails, the answer is off
-        return SessionSettings(problems=(f"{GATES_FILE} cannot be read or parsed: {exc}",))
-    hook = config.hooks.get(SESSION_HOOK)
-    return hook.session if hook is not None and hook.session is not None else SessionSettings()
+        return default_session_settings(kind, (f"{GATES_FILE} cannot be read or parsed: {exc}",))
+    if kind == KIND_REQUIREMENT and config.requirement_problem:
+        return default_session_settings(kind, (config.requirement_problem,))
+    hook = config.hooks.get(KIND_HOOKS[kind])
+    if hook is None or hook.session is None:
+        return default_session_settings(kind)
+    return hook.session
 
 
 # -- the record ---------------------------------------------------------------
@@ -216,6 +245,9 @@ def _line(cost: CriticCost, reservation: str) -> dict[str, Any]:
         "at": cost.at,
         "outcome": cost.outcome,
         "session": cost.session,
+        "kind": cost.kind,
+        "level": cost.level,
+        "text": cost.text,
     }
 
 
@@ -232,6 +264,9 @@ def _cost(line: Mapping[str, Any]) -> CriticCost:
         model=line.get("model"),
         outcome=line.get("outcome"),
         session=line.get("session"),
+        kind=line.get("kind") or KIND_PROPOSAL,
+        level=line.get("level"),
+        text=line.get("text"),
     )
 
 
@@ -248,14 +283,18 @@ def _decide(
     lines: list[dict[str, Any]],
     chain: list[str],
     critic: str,
-    pass_index: int,
+    pass_index: int | None,
 ) -> SessionDecision:
     def no(code: str, reason: str) -> SessionDecision:
         return SessionDecision(False, code, reason, proposal=chain[-1])
 
     if type(pass_index) is not int or not 1 <= pass_index <= settings.max_passes:
         return no(PASS_LIMIT, f"pass {pass_index} is not allowed: max-passes {settings.max_passes}")
-    mine = [line for line in lines if line["change"] in chain]
+    mine = [
+        line
+        for line in lines
+        if line["change"] in chain and (line.get("kind") or KIND_PROPOSAL) == KIND_PROPOSAL
+    ]
     if any(line.get("critic") == critic and line.get("pass") == pass_index for line in mine):
         return no(ALREADY_STARTED, f"{critic} already had a session for pass {pass_index}")
     if settings.max_sessions and len(mine) >= settings.max_sessions:
@@ -263,7 +302,136 @@ def _decide(
             SESSION_LIMIT,
             f"the limit of {settings.max_sessions} sessions per proposal (max-sessions) is reached",
         )
-    return SessionDecision(True, ALLOWED, "", model=settings.model, proposal=chain[-1])
+    return SessionDecision(
+        True,
+        ALLOWED,
+        "",
+        model=settings.model,
+        proposal=chain[-1],
+        level=settings.level,
+        pass_index=pass_index,
+    )
+
+
+@dataclass(frozen=True)
+class _Change:
+    name: str
+    text: str
+
+
+def _change(root: Path, change_dir: Path | None, critic: str) -> _Change | SessionDecision:
+    """What must be true of the change itself before anyone is asked to read it."""
+
+    def no(code: str, reason: str) -> SessionDecision:
+        return SessionDecision(False, code, reason)
+
+    if change_dir is None:
+        return no(NO_DOCUMENTS, "a requirement session needs change_dir")
+    change_dir = Path(change_dir)
+    path = change_dir / ".openspec.yaml"
+    if not path.is_file() or openspec_is_unreadable(path):
+        return no(NOT_AUTHORED, f"{path} is absent or cannot be read")
+    openspec = read_openspec(path)
+    if is_research(openspec) or openspec.get("stage") != "authored":
+        return no(NOT_AUTHORED, f"{change_dir.name} is not a change at stage authored")
+    owner = str(openspec.get("spec_owner") or "").strip()
+    if critic == owner:
+        return no(NOT_ELIGIBLE, f"{critic} is the change's spec owner")
+    try:
+        sensitivity = change_sensitivity(root, openspec)
+        for stem in request_stems(openspec):
+            if any(str(front.get("from")) == critic for _, front in revision_chain(root, stem)):
+                return no(NOT_ELIGIBLE, f"{critic} proposed this change")
+    except (SensitivityError, RevisionError) as exc:
+        return no(NOT_ELIGIBLE, str(exc))
+    if sensitivity is not None:
+        import yaml
+
+        try:
+            gates = yaml.safe_load((Path(root) / GATES_FILE).read_text(encoding="utf-8"))
+            cleared = parse_verification_gates(gates).cleared_for(sensitivity)
+        except Exception as exc:  # noqa: BLE001 - clearance unknown means not cleared
+            return no(NOT_ELIGIBLE, f"clearance for {sensitivity!r} cannot be read: {exc}")
+        if critic not in cleared:
+            return no(NOT_ELIGIBLE, f"{critic} is not cleared for {sensitivity!r}")
+    try:
+        documents = requirement_documents(change_dir)
+    except (OSError, UnicodeError) as exc:
+        return no(NO_DOCUMENTS, f"a document of {change_dir.name} cannot be read: {exc}")
+    if not documents:
+        return no(NO_DOCUMENTS, f"{change_dir.name} has no documents to read")
+    return _Change(change_dir.name, documents_digest(documents))
+
+
+def _decide_requirement(
+    settings: SessionSettings,
+    lines: list[dict[str, Any]],
+    change: _Change,
+    pass_index: int | None,
+) -> SessionDecision:
+    def no(code: str, reason: str) -> SessionDecision:
+        return SessionDecision(False, code, reason, proposal=change.name)
+
+    mine = [
+        line
+        for line in lines
+        if line["change"] == change.name and line.get("kind") == KIND_REQUIREMENT
+    ]
+    if any(line.get("text") == change.text for line in mine):
+        return no(SAME_TEXT, f"{change.name} already had a session for this text")
+    if len(mine) >= settings.max_passes:
+        return no(
+            SESSION_LIMIT,
+            f"the limit of {settings.max_passes} sessions per change (max-passes) is reached",
+        )
+    used = {line.get("pass") for line in mine}
+    if pass_index is None:
+        pass_index = next(n for n in range(1, settings.max_passes + 2) if n not in used)
+    if type(pass_index) is not int or not 1 <= pass_index <= settings.max_passes:
+        return no(PASS_LIMIT, f"pass {pass_index} is not allowed: max-passes {settings.max_passes}")
+    if pass_index in used:
+        return no(ALREADY_STARTED, f"{change.name} already had pass {pass_index}")
+    return SessionDecision(
+        True,
+        ALLOWED,
+        "",
+        model=settings.model,
+        proposal=change.name,
+        level=settings.level,
+        pass_index=pass_index,
+        text=change.text,
+    )
+
+
+def _prepare(
+    root: Path, subject: str, critic: str, kind: str, change_dir: Path | None
+) -> tuple[SessionSettings, list[str] | _Change] | SessionDecision:
+    settings = load_session_settings(root, kind=kind)
+    if refusal := _switched_off(settings):
+        return refusal
+    if kind == KIND_PROPOSAL:
+        chain = _chain(root, subject)
+        return chain if isinstance(chain, SessionDecision) else (settings, chain)
+    change = _change(root, change_dir, critic)
+    if isinstance(change, SessionDecision):
+        return change
+    if change.name != subject:
+        return SessionDecision(
+            False, NO_DOCUMENTS, f"{subject!r} is not the change in {change_dir}"
+        )
+    return settings, change
+
+
+def _answer(
+    settings: SessionSettings,
+    lines: list[dict[str, Any]],
+    found: list[str] | _Change,
+    critic: str,
+    pass_index: int | None,
+) -> SessionDecision:
+    if isinstance(found, _Change):
+        return _decide_requirement(settings, lines, found, pass_index)
+    return _decide(settings, lines, found, critic, pass_index)
 
 
 def _chain(root: Path, proposal: str) -> list[str] | SessionDecision:
@@ -277,29 +445,33 @@ def _switched_off(settings: SessionSettings) -> SessionDecision | None:
     if settings.problems:
         return SessionDecision(False, BAD_SETTING, "; ".join(settings.problems))
     if not settings.on:
-        return SessionDecision(False, OFF, "critic sessions are not turned on for this program")
+        what = "critic" if settings.kind == KIND_PROPOSAL else "requirement critique"
+        return SessionDecision(False, OFF, f"{what} sessions are not turned on for this program")
     return None
 
 
 def may_start_session(
-    root: Path, proposal: str, *, critic: str, pass_index: int
+    root: Path,
+    proposal: str,
+    *,
+    critic: str,
+    pass_index: int | None = None,
+    kind: str = KIND_PROPOSAL,
+    change_dir: Path | None = None,
 ) -> SessionDecision:
     """May a session start now? Reserves nothing: for showing, not for starting.
 
-    *root* is the otaman folder; *proposal* the message stem of the
-    spec-change-request being critiqued.
+    *root* is the otaman folder; *proposal* what :func:`reserve_session` takes.
     """
-    settings = load_session_settings(root)
-    if refusal := _switched_off(settings):
-        return refusal
-    chain = _chain(root, proposal)
-    if isinstance(chain, SessionDecision):
-        return chain
+    ready = _prepare(root, proposal, critic, kind, change_dir)
+    if isinstance(ready, SessionDecision):
+        return ready
+    settings, found = ready
     try:
         if not (Path(root) / COST_RECORD).parent.is_dir():
-            return _decide(settings, [], chain, critic, pass_index)
+            return _answer(settings, [], found, critic, pass_index)
         with _locked(root):
-            return _decide(settings, _read(root), chain, critic, pass_index)
+            return _answer(settings, _read(root), found, critic, pass_index)
     except (CriticRecordError, OSError) as exc:
         return SessionDecision(False, NO_RECORD, str(exc))
 
@@ -309,40 +481,46 @@ def reserve_session(
     proposal: str,
     *,
     critic: str,
-    pass_index: int,
+    pass_index: int | None = None,
     route: str | None = None,
+    kind: str = KIND_PROPOSAL,
+    change_dir: Path | None = None,
 ) -> SessionDecision:
-    """:func:`may_start_session`, and if allowed take the place in the same step."""
-    settings = load_session_settings(root)
-    if refusal := _switched_off(settings):
-        return refusal
-    chain = _chain(root, proposal)
-    if isinstance(chain, SessionDecision):
-        return chain
+    """:func:`may_start_session`, and if allowed take the place in the same step.
+
+    For a proposal, *proposal* is the message stem of the spec-change-request and
+    *pass_index* is required. For ``kind="requirement"``, *proposal* is the change
+    name, *change_dir* its folder, and *pass_index* may be left to core.
+    """
+    ready = _prepare(root, proposal, critic, kind, change_dir)
+    if isinstance(ready, SessionDecision):
+        return ready
+    settings, found = ready
     try:
         with _locked(root):
             lines = _read(root)
-            decision = _decide(settings, lines, chain, critic, pass_index)
+            decision = _answer(settings, lines, found, critic, pass_index)
             if not decision.allowed:
                 return decision
             reservation = uuid.uuid4().hex
             cost = record_critic_cost(
-                chain[-1],
+                str(decision.proposal),
                 critic=critic,
-                pass_index=pass_index,
+                pass_index=int(decision.pass_index or 0),
                 input_tokens=None,
                 output_tokens=None,
                 usd=None,
                 at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 route=route,
                 model=settings.model,
+                kind=settings.kind,
+                level=settings.level,
+                text=decision.text,
             )
             _write(root, [*lines, _line(cost, reservation)])
     except (CriticRecordError, OSError) as exc:
         return SessionDecision(False, NO_RECORD, str(exc))
-    return SessionDecision(
-        True, ALLOWED, "", model=settings.model, reservation=reservation, proposal=chain[-1]
-    )
+    return replace(decision, reservation=reservation)
 
 
 def _open_line(lines: list[dict[str, Any]], reservation: str) -> int:
@@ -383,6 +561,9 @@ def finish_session(
             model=old.model,
             outcome=outcome,
             session=session,
+            kind=old.kind,
+            level=old.level,
+            text=old.text,
         )
         lines[index] = _line(cost, reservation)
         _write(root, lines)
@@ -403,9 +584,13 @@ __all__ = [
     "BAD_REFERENCE",
     "BAD_SETTING",
     "COST_RECORD",
+    "NOT_AUTHORED",
+    "NOT_ELIGIBLE",
+    "NO_DOCUMENTS",
     "NO_RECORD",
     "OFF",
     "PASS_LIMIT",
+    "SAME_TEXT",
     "SESSION_LIMIT",
     "CriticRecordError",
     "SessionDecision",

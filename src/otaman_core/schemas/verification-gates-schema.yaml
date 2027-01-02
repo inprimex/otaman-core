@@ -62,8 +62,9 @@ properties:
         session:
           type: object
           description: >-
-            Only on spec-proposal-critique: may the platform start the critic session
-            itself. Off unless auto-start is the boolean true.
+            Only on spec-proposal-critique and spec-requirement-critique: may the
+            platform start the critic session itself. Off unless auto-start is the
+            boolean true.
           additionalProperties: false
           properties:
             auto-start:
@@ -71,6 +72,10 @@ properties:
             model:
               type: string
               enum: [fable, opus, sonnet, haiku]
+            level:
+              type: integer
+              enum: [1, 2, 3]
+              description: "Level of mistake to ask for. Default: proposal 2, requirement 3."
             max-passes:
               type: integer
               minimum: 1
@@ -78,7 +83,8 @@ properties:
             max-sessions:
               type: integer
               minimum: 0
-              description: "Sessions per proposal, all passes together; 0 is no limit."
+              description: >-
+                Proposal hook only. Sessions per proposal, all passes together; 0 is no limit.
         sensitivity-overrides:
           type: object
           description: "sensitivity class -> the policy that replaces primary for that class."

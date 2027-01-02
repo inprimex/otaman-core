@@ -159,6 +159,9 @@ VALID_TYPES = {
     # spec-change-request, critic agent -> proposer + human queue. plugin writes it,
     # cli renders it on the console proposal row and in spec status.
     "spec-proposal-critique-result",
+    # critique-depth-by-mistake-level: the verdict on an authored requirement, or why
+    # there is none. plugin writes it, core's requirement_critique reads it.
+    "spec-requirement-critique-result",
 }
 
 #: decision-required carries four pieces of information (the delta): the agent
@@ -209,6 +212,7 @@ MACHINE_EMITTED_TYPES: frozenset[str] = frozenset(
         "post-commit-review",
         # the critique's result command, which derives the verdict from the findings
         "spec-proposal-critique-result",
+        "spec-requirement-critique-result",
         # the spec lifecycle's own notices, emitted by the stage machine
         "spec-approval-pending",
         "request-human-review",
@@ -471,6 +475,18 @@ def validate_message_content(
         value = fm["sensitivity"]
         if not (isinstance(value, str) and value.strip()):
             errors.append(f"sensitivity must be one class name, got {value!r}")
+
+    # critique-depth-by-mistake-level 1.2: what the surfaces read back
+    if msg_type == "spec-requirement-critique-result":
+        needed = ["change", "verdict"]
+        needed += (
+            ["reason"] if fm.get("verdict") == "not-run" else ["level", "model", "pass", "text"]
+        )
+        errors.extend(
+            f"{msg_type} must carry '{key}'" for key in needed if fm.get(key) in (None, "")
+        )
+        if fm.get("verdict") not in (None, "pass", "has-comments", "fail", "not-run"):
+            errors.append(f"unknown verdict {fm.get('verdict')!r}")
 
     # delivery-authorization-envelope 1.1: a decision-required must NAME the
     # decision it is asking for — a bare "I am blocked" with no decision, blocked
